@@ -11,6 +11,8 @@ let browser;
 let context;
 let dedicatedChrome;
 let connecting;
+let shuttingDown;
+let idleShutdownTimer;
 const pageSlots = [];
 const pageWaiters = [];
 // One rendered page is enough for the fallback crawler. Multiple tabs make
@@ -20,6 +22,45 @@ const maxConcurrentPages = 1;
 // A challenged page may need the initial navigation, a short cookie-setting
 // pause and one retry. Keep the outer deadline long enough for that sequence.
 const inspectionTimeoutMilliseconds = 45_000;
+const idleShutdownMilliseconds = 5_000;
+
+function cancelIdleShutdown() {
+  if (idleShutdownTimer) clearTimeout(idleShutdownTimer);
+  idleShutdownTimer = undefined;
+}
+
+async function shutdownBrowser() {
+  cancelIdleShutdown();
+  if (shuttingDown) return await shuttingDown;
+  if (!browser) return;
+  shuttingDown = (async () => {
+    const activeBrowser = browser;
+    // `close()` on a CDP attachment may only disconnect Playwright. Send the
+    // Chromium browser command first so the dedicated Chrome process and all
+    // of its helpers really exit. This profile is crawler-only (port 9223).
+    try {
+      const session = await activeBrowser.newBrowserCDPSession();
+      await session.send('Browser.close');
+    } catch {
+      try { await activeBrowser.close(); } catch {}
+    }
+    if (dedicatedChrome?.exitCode === null) dedicatedChrome.kill('SIGTERM');
+    browser = undefined;
+    context = undefined;
+    pageSlots.length = 0;
+    dedicatedChrome = undefined;
+  })();
+  try { await shuttingDown; } finally { shuttingDown = undefined; }
+}
+
+function scheduleIdleShutdown() {
+  cancelIdleShutdown();
+  idleShutdownTimer = setTimeout(() => {
+    if (!pageSlots.some(slot => slot.busy) && pageWaiters.length === 0) {
+      void shutdownBrowser();
+    }
+  }, idleShutdownMilliseconds);
+}
 
 async function debuggerEndpoint(port) {
   const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(3_000) });
@@ -55,6 +96,7 @@ async function startDedicatedChrome() {
 }
 
 async function connect() {
+  if (shuttingDown) await shuttingDown;
   if (browser?.isConnected()) return;
   if (connecting) return await connecting;
   connecting = (async () => {
@@ -79,6 +121,7 @@ async function connect() {
 }
 
 async function acquirePage() {
+  cancelIdleShutdown();
   await connect();
   while (true) {
     const idle = pageSlots.find(slot => !slot.busy);
@@ -114,7 +157,9 @@ async function releasePage(slot) {
   // cookies, while an empty tab drops the site's ongoing CPU workload.
   try { await slot.page.goto('about:blank', { waitUntil: 'commit', timeout: 2_000 }); } catch {}
   slot.busy = false;
-  pageWaiters.shift()?.();
+  const waiter = pageWaiters.shift();
+  if (waiter) waiter();
+  else scheduleIdleShutdown();
 }
 
 async function discardPage(slot) {
@@ -122,7 +167,9 @@ async function discardPage(slot) {
   if (index >= 0) pageSlots.splice(index, 1);
   try { await slot.page?.close({ runBeforeUnload: false }); } catch {}
   // Wake one waiting request so it can create a clean replacement tab.
-  pageWaiters.shift()?.();
+  const waiter = pageWaiters.shift();
+  if (waiter) waiter();
+  else scheduleIdleShutdown();
 }
 
 async function withDeadline(work, milliseconds) {
@@ -205,3 +252,4 @@ for await (const line of input) {
     process.stdout.write(JSON.stringify({ id: '', status: null, url: '', contentLength: 0, error: String(error?.message ?? error) }) + '\n');
   }
 }
+await shutdownBrowser();

@@ -118,7 +118,10 @@ actor ChromeFallbackQueue {
 
     func run(onRecord: @escaping @Sendable (CrawlRecord, ChromeCDPVerification) async -> Void, onProgress: @escaping @Sendable (Bool) async -> Void) async {
         await withTaskGroup(of: Void.self) { group in
-            for _ in 0..<2 {
+            // The CDP bridge deliberately owns one rendered tab. A single
+            // producer prevents a second request from spending its timeout
+            // waiting behind a long-running WAF challenge.
+            for _ in 0..<1 {
                 group.addTask {
                     while true {
                         guard let original = await self.next() else {

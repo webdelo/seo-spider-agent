@@ -1,5 +1,6 @@
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
+import { unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -220,15 +221,25 @@ async function inspect(request) {
     }, inspectionTimeoutMilliseconds);
     // Keep the IPC response bounded. Status verification remains useful even
     // when a rare HTML document is too large to send back for parsing.
-    const body = Buffer.byteLength(html) <= 4 * 1024 * 1024 ? Buffer.from(html).toString('base64') : '';
+    const bodyIsAvailable = Buffer.byteLength(html) <= 4 * 1024 * 1024;
+    const htmlPath = bodyIsAvailable
+      ? path.join(os.tmpdir(), `sharespider-cdp-${request.id}.html`)
+      : '';
+    if (htmlPath) {
+      await writeFile(htmlPath, html, 'utf8');
+      // Swift normally removes the file immediately after reading it. Keep a
+      // fallback cleanup for an app crash or an actor-level timeout.
+      const cleanup = setTimeout(() => { void unlink(htmlPath).catch(() => {}); }, 120_000);
+      cleanup.unref();
+    }
     process.stdout.write(JSON.stringify({
       id: request.id,
       status: response?.status() ?? null,
       url: slot.page.url(),
       contentLength: Buffer.byteLength(html),
       contentType: await response?.headerValue('content-type') ?? '',
-      htmlBase64: body,
-      error: body ? '' : 'Chrome page is larger than the local parsing limit.'
+      htmlPath,
+      error: bodyIsAvailable ? '' : 'Chrome page is larger than the local parsing limit.'
     }) + '\n');
   } catch (error) {
     discardSlot = String(error?.message ?? error).includes('timed out');

@@ -67,8 +67,12 @@ actor ChromeCDPSession {
     private func startIfNeeded(helper: URL) throws {
         if process?.isRunning == true { return }
         let process = Process(); let stdin = Pipe(); let stdout = Pipe(); let stderr = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["node", helper.path]
+        // A Finder-launched macOS app does not inherit the user's shell PATH.
+        // Use the Node runtime shipped inside the signed app bundle, matching
+        // the other Chrome/GSC helpers, instead of relying on `env node`.
+        let node = ChromeGSCPageIndexingSync.nodeLaunch()
+        process.executableURL = node.executableURL
+        process.arguments = node.argumentsPrefix + [helper.path]
         process.environment = ChromeGSCPageIndexingSync.playwrightEnvironment()
         process.standardInput = stdin; process.standardOutput = stdout; process.standardError = stderr
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -90,7 +94,17 @@ actor ChromeCDPSession {
             guard let value = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                   let id = value["id"] as? String,
                   let continuation = pending.removeValue(forKey: id) else { continue }
-            let html = (value["htmlBase64"] as? String).flatMap { Data(base64Encoded: $0) }.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let html: String
+            if let htmlPath = value["htmlPath"] as? String,
+               URL(fileURLWithPath: htmlPath).deletingLastPathComponent().standardizedFileURL == FileManager.default.temporaryDirectory.standardizedFileURL,
+               let data = try? Data(contentsOf: URL(fileURLWithPath: htmlPath)) {
+                html = String(data: data, encoding: .utf8) ?? ""
+                try? FileManager.default.removeItem(atPath: htmlPath)
+            } else {
+                // Backward compatibility for a helper retained during an app
+                // replacement; new helpers use the bounded file handoff.
+                html = (value["htmlBase64"] as? String).flatMap { Data(base64Encoded: $0) }.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            }
             continuation.resume(returning: ChromeCDPVerification(status: value["status"] as? Int, finalURL: value["url"] as? String ?? "", contentLength: value["contentLength"] as? Int ?? 0, contentType: value["contentType"] as? String ?? "", html: html, error: value["error"] as? String ?? ""))
         }
     }

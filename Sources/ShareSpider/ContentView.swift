@@ -203,6 +203,7 @@ struct ProjectJournalView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     if let project = selected {
                         HStack { VStack(alignment: .leading) { Text(project.name).font(.title3.weight(.semibold)); Text(project.startURL).foregroundStyle(.secondary) }; Spacer(); Button("Run project") { model.start(project: project); dismiss() }.buttonStyle(.borderedProminent); Button(role: .destructive) { journal.remove(project); selectedID = journal.projects.first?.id } label: { Image(systemName: "trash") }.buttonStyle(.borderless) }
+                            .padding(.trailing, 120)
                         Text("Latest check: \(project.latestRun?.date.formatted(date: .abbreviated, time: .shortened) ?? "not run yet") · \(project.latestRun?.urlCount ?? 0) URLs").font(.caption).foregroundStyle(.secondary)
                         VStack(alignment: .leading, spacing: 5) {
                             Text("X-BD-Audit token").font(.subheadline.weight(.semibold))

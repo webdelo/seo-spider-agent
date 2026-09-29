@@ -266,7 +266,16 @@ final class CrawlViewModel: ObservableObject {
         let diagnosticsLog = CrawlDiagnosticsLog(startURL: startText, date: startedAt ?? Date())
         stageProgress = CrawlStageProgress()
         speedSamples = [(ProcessInfo.processInfo.systemUptime, 0)]
-        let selectedMode = mode; let selectedSettings = settings
+        let selectedMode = mode
+        var selectedSettings = settings
+        if let projectID = activeProjectID,
+           let project = ProjectJournalStore.shared.projects.first(where: { $0.id == projectID }),
+           URLIdentity.isSamePage(project.startURL, startText) {
+            let token = ProjectAuditTokenStore.load(projectID: projectID)
+            selectedSettings.xBDAuditToken = token.isEmpty ? nil : token
+        } else {
+            selectedSettings.xBDAuditToken = nil
+        }
         Task { await diagnosticsLog.configuration(settings: selectedSettings) }
         launchConfiguredIntegrationsAtCrawlStart()
         task = Task { [weak self, crawler] in

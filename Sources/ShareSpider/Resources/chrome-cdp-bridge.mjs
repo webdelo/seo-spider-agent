@@ -128,7 +128,7 @@ async function acquirePage() {
     const idle = pageSlots.find(slot => !slot.busy);
     if (idle) { idle.busy = true; return idle; }
     if (pageSlots.length < maxConcurrentPages) {
-      const slot = { page: undefined, busy: true };
+      const slot = { page: undefined, busy: true, auditToken: '', auditHost: '', auditSubdomains: false };
       pageSlots.push(slot);
       try {
         slot.page = await context.newPage();
@@ -137,11 +137,21 @@ async function acquirePage() {
         // files do not affect that result, but can dominate CPU, memory and
         // bandwidth on image-heavy sites.
         await slot.page.route('**/*', route => {
-          const resourceType = route.request().resourceType();
+          const request = route.request();
+          const resourceType = request.resourceType();
           if (resourceType === 'image' || resourceType === 'media' || resourceType === 'font') {
             return route.abort();
           }
-          return route.continue();
+          const headers = { ...request.headers() };
+          delete headers['x-bd-audit'];
+          let requestHost = '';
+          try { requestHost = new URL(request.url()).hostname.toLowerCase(); } catch {}
+          const normalizedRequestHost = requestHost.startsWith('www.') ? requestHost.slice(4) : requestHost;
+          const normalizedAuditHost = slot.auditHost.startsWith('www.') ? slot.auditHost.slice(4) : slot.auditHost;
+          const authorized = normalizedRequestHost === normalizedAuditHost ||
+            (slot.auditSubdomains && normalizedRequestHost.endsWith(`.${normalizedAuditHost}`));
+          if (slot.auditToken && normalizedAuditHost && authorized) headers['X-BD-Audit'] = slot.auditToken;
+          return route.continue({ headers });
         });
         return slot;
       }
@@ -157,6 +167,9 @@ async function releasePage(slot) {
   // running after the crawl is stopped. The browser context keeps challenge
   // cookies, while an empty tab drops the site's ongoing CPU workload.
   try { await slot.page.goto('about:blank', { waitUntil: 'commit', timeout: 2_000 }); } catch {}
+  slot.auditToken = '';
+  slot.auditHost = '';
+  slot.auditSubdomains = false;
   slot.busy = false;
   const waiter = pageWaiters.shift();
   if (waiter) waiter();
@@ -192,6 +205,10 @@ async function inspect(request) {
   let discardSlot = false;
   try {
     slot = await acquirePage();
+    const auditToken = typeof request.xBDAuditToken === 'string' ? request.xBDAuditToken.trim() : '';
+    slot.auditToken = auditToken;
+    slot.auditHost = typeof request.auditHost === 'string' ? request.auditHost.toLowerCase() : '';
+    slot.auditSubdomains = request.auditSubdomains === 'true';
     const { response, html } = await withDeadline(async () => {
       let latestDocumentResponse;
       const observeDocument = candidate => {

@@ -35,9 +35,11 @@ struct RobotsRules: Sendable {
         return path.range(of: "^\(escaped)\(endAnchored ? "$" : "")", options: .regularExpression) != nil
     }
 
-    static func load(for start: URL, session: URLSession) async -> RobotsRules {
+    static func load(for start: URL, session: URLSession, authorization: ProjectAuditAuthorization? = nil) async -> RobotsRules {
         guard var c = URLComponents(url: start, resolvingAgainstBaseURL: false) else { return RobotsRules() }; c.path = "/robots.txt"; c.query = nil
-        guard let u = c.url, let (data, _) = try? await session.data(from: u), let text = String(data: data, encoding: .utf8) else { return RobotsRules() }
+        guard let u = c.url else { return RobotsRules() }
+        let request = authorization?.request(for: u) ?? URLRequest(url: u)
+        guard let (data, _) = try? await session.data(for: request), let text = String(data: data, encoding: .utf8) else { return RobotsRules() }
         var result = RobotsRules(); var agents: [String] = []; var sectionHasDirective = false
         for raw in text.components(separatedBy: .newlines) {
             let line = raw.split(separator: "#", maxSplits: 1).first?.trimmingCharacters(in: .whitespaces) ?? ""
@@ -78,25 +80,25 @@ private final class SitemapXMLDelegate: NSObject, XMLParserDelegate {
 enum SitemapLoader {
     /// An already-loaded robots file may be supplied by the crawl preflight so
     /// sitemap discovery does not issue a second serial robots.txt request.
-    static func discover(for start: URL, session: URLSession, robots suppliedRobots: RobotsRules? = nil) async -> SitemapAudit {
+    static func discover(for start: URL, session: URLSession, robots suppliedRobots: RobotsRules? = nil, authorization: ProjectAuditAuthorization? = nil) async -> SitemapAudit {
         let robots: RobotsRules
         if let suppliedRobots {
             robots = suppliedRobots
         } else {
-            robots = await RobotsRules.load(for: start, session: session)
+            robots = await RobotsRules.load(for: start, session: session, authorization: authorization)
         }
         let roots: [URL]
         if robots.sitemaps.isEmpty, var parts = URLComponents(url: start, resolvingAgainstBaseURL: false) {
             parts.path = "/sitemap.xml"; parts.query = nil; roots = parts.url.map { [$0] } ?? []
         } else { roots = Array(Set(robots.sitemaps)).sorted { $0.absoluteString < $1.absoluteString } }
         guard !roots.isEmpty else { return SitemapAudit(roots: roots, error: "No sitemap URL could be constructed.") }
-        var audit = await scan(roots, session: session)
+        var audit = await scan(roots, session: session, authorization: authorization)
         // A robots declaration can be stale. In that case attempt the standard
         // address as a final discovery fallback.
         if audit.documents.isEmpty, var parts = URLComponents(url: start, resolvingAgainstBaseURL: false) {
             parts.path = "/sitemap.xml"; parts.query = nil
             if let fallback = parts.url, !roots.contains(fallback) {
-                audit = await scan([fallback], session: session)
+                audit = await scan([fallback], session: session, authorization: authorization)
                 audit.roots = roots + [fallback]
             }
         }
@@ -105,17 +107,18 @@ enum SitemapLoader {
     }
 
     static func load(_ roots: [URL], session: URLSession) async -> Set<String> {
-        await scan(roots, session: session).urls
+        await scan(roots, session: session, authorization: nil).urls
     }
 
-    private static func scan(_ roots: [URL], session: URLSession) async -> SitemapAudit {
+    private static func scan(_ roots: [URL], session: URLSession, authorization: ProjectAuditAuthorization?) async -> SitemapAudit {
         var audit = SitemapAudit(roots: roots); var pending = roots; var seen = Set<String>()
         while !pending.isEmpty {
             let sitemap = pending.removeFirst()
             guard !seen.contains(sitemap.absoluteString) else { continue }
             seen.insert(sitemap.absoluteString)
             do {
-                let (data, response) = try await session.data(from: sitemap)
+                let request = authorization?.request(for: sitemap) ?? URLRequest(url: sitemap)
+                let (data, response) = try await session.data(for: request)
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard (200..<300).contains(status) else { audit.documents.append(SitemapDocument(url: sitemap, byteSize: data.count, error: "HTTP \(status)")); continue }
                 let parser = XMLParser(data: data); let delegate = SitemapXMLDelegate(); parser.delegate = delegate
@@ -130,13 +133,33 @@ enum SitemapLoader {
 }
 
 final class CrawlRedirectObserver: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let authorization: ProjectAuditAuthorization?
     var chain: [URL] = []; var codes: [Int] = []
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) { codes.append(response.statusCode); if let u = request.url { chain.append(u) }; completionHandler(request) }
+    init(authorization: ProjectAuditAuthorization? = nil) { self.authorization = authorization }
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        codes.append(response.statusCode)
+        if let u = request.url { chain.append(u) }
+        var redirected = request
+        authorization?.apply(to: &redirected)
+        completionHandler(redirected)
+    }
     /// URLSession gives `Data` after gzip/Brotli decoding. Task metrics retain
     /// the on-the-wire response-body byte count, which is what users mean by
     /// transfer weight.
     var responseBodyBytesReceived = 0
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
         responseBodyBytesReceived = metrics.transactionMetrics.reduce(0) { $0 + Int($1.countOfResponseBodyBytesReceived) }
+    }
+}
+
+/// Keeps X-BD-Audit scoped when robots, sitemaps or static resources redirect.
+/// These sessions do not need the crawl metrics collected above.
+final class ProjectAuditRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let authorization: ProjectAuditAuthorization?
+    init(authorization: ProjectAuditAuthorization?) { self.authorization = authorization }
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        var redirected = request
+        authorization?.apply(to: &redirected)
+        completionHandler(redirected)
     }
 }

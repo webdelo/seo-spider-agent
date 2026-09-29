@@ -50,6 +50,46 @@ struct CrawlSettings: Sendable, Codable {
     var enableGSCChromeReports = true
     var enableDataForSEO = true
     var enableGSCBacklinkSync = true
+    /// Runtime-only project credential. ProjectJournal never serializes it;
+    /// the value is copied from Keychain immediately before a project crawl.
+    var xBDAuditToken: String? = nil
+}
+
+/// Applies a project's private bypass header only to that project's own host.
+/// This prevents a crawl from forwarding the token to third-party resources or
+/// to an unrelated host reached through a redirect.
+struct ProjectAuditAuthorization: Sendable {
+    let token: String
+    let rootHost: String
+    let includeSubdomains: Bool
+
+    init?(token: String?, rootHost: String, includeSubdomains: Bool) {
+        guard let value = token?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        self.token = value
+        self.rootHost = rootHost.lowercased()
+        self.includeSubdomains = includeSubdomains
+    }
+
+    func authorizes(_ url: URL) -> Bool {
+        guard let candidate = url.host?.lowercased() else { return false }
+        let root = rootHost.hasPrefix("www.") ? String(rootHost.dropFirst(4)) : rootHost
+        let host = candidate.hasPrefix("www.") ? String(candidate.dropFirst(4)) : candidate
+        return host == root || (includeSubdomains && host.hasSuffix(".\(root)"))
+    }
+
+    func apply(to request: inout URLRequest) {
+        if let url = request.url, authorizes(url) {
+            request.setValue(token, forHTTPHeaderField: "X-BD-Audit")
+        } else {
+            request.setValue(nil, forHTTPHeaderField: "X-BD-Audit")
+        }
+    }
+
+    func request(for url: URL) -> URLRequest {
+        var request = URLRequest(url: url)
+        apply(to: &request)
+        return request
+    }
 }
 
 enum CrawlSettingsStore {
@@ -61,6 +101,7 @@ enum CrawlSettingsStore {
     }
     static func load() -> CrawlSettings {
         guard let data = try? Data(contentsOf: file), var value = try? JSONDecoder().decode(CrawlSettings.self, from: data) else { return CrawlSettings() }
+        value.xBDAuditToken = nil
         // Move only the previous built-in browser-like value to the transparent
         // ShareSpider identity. Any intentionally configured custom UA stays.
         if value.userAgent == CrawlSettings.legacySafariUserAgent {
@@ -70,7 +111,9 @@ enum CrawlSettingsStore {
         return value
     }
     static func save(_ value: CrawlSettings) {
-        guard let data = try? JSONEncoder().encode(value) else { return }
+        var persisted = value
+        persisted.xBDAuditToken = nil
+        guard let data = try? JSONEncoder().encode(persisted) else { return }
         try? data.write(to: file, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }

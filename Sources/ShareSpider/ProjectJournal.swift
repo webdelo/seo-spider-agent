@@ -136,7 +136,11 @@ final class ProjectJournalStore: ObservableObject {
         if summary.added > 0 { save() }
         return summary
     }
-    func remove(_ project: SEOProject) { projects.removeAll { $0.id == project.id }; save() }
+    func remove(_ project: SEOProject) {
+        ProjectAuditTokenStore.delete(projectID: project.id)
+        projects.removeAll { $0.id == project.id }
+        save()
+    }
     func record(startURL: String, records: [CrawlRecord], issues: [Issue]) {
         let key = canonicalProjectKey(startURL)
         if let existing = projects.first(where: { canonicalProjectKey($0.startURL) == key }) {

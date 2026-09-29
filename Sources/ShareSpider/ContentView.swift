@@ -158,6 +158,8 @@ struct ProjectJournalView: View {
     @State private var regularEnabled = false
     @State private var regularTime = Date()
     @State private var scheduleStatus = ""
+    @State private var auditToken = ""
+    @State private var auditTokenStatus = ""
     private var selected: SEOProject? { journal.projects.first { $0.id == selectedID } ?? journal.projects.first }
 
     var body: some View {
@@ -202,6 +204,22 @@ struct ProjectJournalView: View {
                     if let project = selected {
                         HStack { VStack(alignment: .leading) { Text(project.name).font(.title3.weight(.semibold)); Text(project.startURL).foregroundStyle(.secondary) }; Spacer(); Button("Run project") { model.start(project: project); dismiss() }.buttonStyle(.borderedProminent); Button(role: .destructive) { journal.remove(project); selectedID = journal.projects.first?.id } label: { Image(systemName: "trash") }.buttonStyle(.borderless) }
                         Text("Latest check: \(project.latestRun?.date.formatted(date: .abbreviated, time: .shortened) ?? "not run yet") · \(project.latestRun?.urlCount ?? 0) URLs").font(.caption).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("X-BD-Audit token").font(.subheadline.weight(.semibold))
+                            HStack(spacing: 8) {
+                                SecureField("Enter token", text: $auditToken)
+                                    .textFieldStyle(.roundedBorder)
+                                    .onChange(of: auditToken) { _, _ in auditTokenStatus = "" }
+                                    .onSubmit { saveAuditToken(for: project) }
+                                Button("Save") { saveAuditToken(for: project) }
+                            }
+                            Text("Sent as the X-BD-Audit header only when this project is crawled.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            if !auditTokenStatus.isEmpty {
+                                Text(auditTokenStatus).font(.caption)
+                                    .foregroundStyle(auditTokenStatus == "Saved" ? .green : .red)
+                            }
+                        }
                         Divider()
                         Text("Regularity").font(.headline)
                         Toggle("Run automatically every day", isOn: Binding(get: { regularEnabled }, set: { enabled in updateSchedule(project: project, enabled: enabled, time: regularTime) }))
@@ -240,6 +258,17 @@ struct ProjectJournalView: View {
         regularEnabled = value?.regularCheckTime != nil
         regularTime = value?.regularCheckTime ?? Date()
         scheduleStatus = ""
+        auditToken = value.map { ProjectAuditTokenStore.load(projectID: $0.id) } ?? ""
+        auditTokenStatus = ""
+    }
+    private func saveAuditToken(for project: SEOProject) {
+        do {
+            try ProjectAuditTokenStore.save(auditToken, projectID: project.id)
+            auditToken = ProjectAuditTokenStore.load(projectID: project.id)
+            auditTokenStatus = "Saved"
+        } catch {
+            auditTokenStatus = "Could not save token: \(error.localizedDescription)"
+        }
     }
     private func updateSchedule(project: SEOProject, enabled: Bool, time: Date) {
         let error = journal.setRegularSchedule(projectID: project.id, time: enabled ? time : nil)

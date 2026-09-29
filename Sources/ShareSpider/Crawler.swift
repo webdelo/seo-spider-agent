@@ -307,13 +307,14 @@ actor ResourceMeasurementCache {
     private let completedLimit = 16_000
     private let gate: ResourceProbeGate
     init(limit: Int = 4) { gate = ResourceProbeGate(limit: limit) }
-    func size(url: URL, session: URLSession) async -> Int {
+    func size(url: URL, session: URLSession, authorization: ProjectAuditAuthorization?) async -> Int {
         let key = url.absoluteString
         if let value = completed[key] { return value }
         if let existing = inFlight[key] { return await existing.value }
         let task = Task { [gate] in
             await gate.acquire()
             var request = URLRequest(url: url)
+            authorization?.apply(to: &request)
             request.httpMethod = "HEAD"
             request.timeoutInterval = 3
             var size = 0
@@ -356,23 +357,25 @@ final class SpiderCrawler: @unchecked Sendable {
         // user-selected crawl parallelism for HTML documents, but retain a
         // conservative ceiling so a small origin is not overwhelmed.
         configuration.httpMaximumConnectionsPerHost = max(2, min(settings.concurrency, 16))
-        configuration.httpAdditionalHeaders = [
+        let requestHeaders = [
             "User-Agent": settings.userAgent,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,image/svg+xml,image/*;q=0.8,*/*;q=0.7",
             "Accept-Language": "en-US,en;q=0.9"
         ]
+        configuration.httpAdditionalHeaders = requestHeaders
+        let auditAuthorization = ProjectAuditAuthorization(token: settings.xBDAuditToken, rootHost: rootHost, includeSubdomains: settings.crawlSubdomains)
         let session = URLSession(configuration: configuration)
         let preflightConfiguration = configuration.copy() as! URLSessionConfiguration
         preflightConfiguration.timeoutIntervalForRequest = min(settings.timeout, 5)
         preflightConfiguration.timeoutIntervalForResource = min(settings.timeout, 12)
-        let preflightSession = URLSession(configuration: preflightConfiguration)
+        let preflightSession = URLSession(configuration: preflightConfiguration, delegate: ProjectAuditRedirectDelegate(authorization: auditAuthorization), delegateQueue: nil)
         // Page Weight is deliberately a separate, low-priority network pool.
         // Sharing the HTML session let a burst of image/CSS HEAD requests occupy
         // every host connection and reduce the crawler to a fraction of its rate.
         let resourceConfiguration = configuration.copy() as! URLSessionConfiguration
         resourceConfiguration.httpMaximumConnectionsPerHost = 4
         resourceConfiguration.timeoutIntervalForRequest = min(settings.timeout, 8)
-        let resourceSession = URLSession(configuration: resourceConfiguration)
+        let resourceSession = URLSession(configuration: resourceConfiguration, delegate: ProjectAuditRedirectDelegate(authorization: auditAuthorization), delegateQueue: nil)
         let resourceCache = ResourceMeasurementCache(limit: 4)
         // Keep HTTP at the configured rate, but cap expensive DOM construction
         // independently. Two concurrent parses are enough to keep CPU busy on
@@ -383,7 +386,7 @@ final class SpiderCrawler: @unchecked Sendable {
         let requestGates = AdaptiveDomainGates(concurrency: settings.concurrency)
         let fallbackQueue = ChromeFallbackQueue()
         let fallbackTask = Task {
-            await fallbackQueue.run(onRecord: { [weak self] record, check in
+            await fallbackQueue.run(auditToken: settings.xBDAuditToken, authorizedHost: rootHost, includeSubdomains: settings.crawlSubdomains, onRecord: { [weak self] record, check in
                 var verified = record
                 if let self, check.hasParseableHTML {
                     await self.enrichCDPHTML(check.html, into: &verified, rootHost: rootHost, settings: settings, htmlAnalysisGate: htmlAnalysisGate)
@@ -403,7 +406,7 @@ final class SpiderCrawler: @unchecked Sendable {
                             if await weights.finished() { return }
                             try? await Task.sleep(for: .milliseconds(100)); continue
                         }
-                        let updated = await self.measureWeight(record, session: resourceSession, cache: resourceCache)
+                        let updated = await self.measureWeight(record, session: resourceSession, cache: resourceCache, authorization: auditAuthorization)
                         await onRecord(updated)
                         await weights.complete(partial: updated.weightStatus == "Partial")
                         await onStages(weights.snapshot())
@@ -415,9 +418,9 @@ final class SpiderCrawler: @unchecked Sendable {
         // Sitemap discovery is independent from the "respect robots" crawl
         // policy. It intentionally runs concurrently with the homepage fetch.
         let preflightTask = Task {
-            let robots = await RobotsRules.load(for: seeds[0], session: preflightSession)
+            let robots = await RobotsRules.load(for: seeds[0], session: preflightSession, authorization: auditAuthorization)
             let sitemapURLs: Set<String> = mode == .spider
-                ? await SitemapLoader.discover(for: seeds[0], session: preflightSession, robots: robots).urls
+                ? await SitemapLoader.discover(for: seeds[0], session: preflightSession, robots: robots, authorization: auditAuthorization).urls
                 : []
             await preflight.update(robots: robots, sitemapURLs: sitemapURLs)
             if mode == .spider {
@@ -553,7 +556,10 @@ final class SpiderCrawler: @unchecked Sendable {
         let start = Date()
         var result = CrawlRecord(url: url, kind: HTMLAnalyzer.isInternal(url, rootHost: rootHost, subdomains: settings.crawlSubdomains) ? .internalURL : .external, depth: depth)
         do {
-            let observer = CrawlRedirectObserver()
+            let authorization = ProjectAuditAuthorization(token: settings.xBDAuditToken, rootHost: rootHost, includeSubdomains: settings.crawlSubdomains)
+            let observer = CrawlRedirectObserver(authorization: authorization)
+            let redirectSession = URLSession(configuration: session.configuration, delegate: observer, delegateQueue: nil)
+            defer { redirectSession.invalidateAndCancel() }
             let fetched: (Data, URLResponse)
             var usedImageHeadProbe = false
             if Self.isLikelyImageURL(url) {
@@ -567,9 +573,10 @@ final class SpiderCrawler: @unchecked Sendable {
                     if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
                     do {
                         var request = URLRequest(url: url)
+                        authorization?.apply(to: &request)
                         request.httpMethod = "HEAD"
                         request.timeoutInterval = min(8, settings.timeout)
-                        let candidate = try await session.data(for: request)
+                        let candidate = try await redirectSession.data(for: request)
                         imageResponse = candidate
                         if let http = candidate.1 as? HTTPURLResponse, (200...399).contains(http.statusCode) {
                             usedImageHeadProbe = true
@@ -584,16 +591,16 @@ final class SpiderCrawler: @unchecked Sendable {
                     // in a browser, so confirm it with one GET before reporting
                     // a broken image.
                     do {
-                        fetched = try await session.data(from: url)
+                        let request = authorization?.request(for: url) ?? URLRequest(url: url)
+                        fetched = try await redirectSession.data(for: request)
                     } catch {
                         if let imageResponse { fetched = imageResponse }
                         else { throw lastError ?? error }
                     }
                 }
             } else {
-                let redirectSession = URLSession(configuration: session.configuration, delegate: observer, delegateQueue: nil)
-                defer { redirectSession.invalidateAndCancel() }
-                fetched = try await redirectSession.data(from: url)
+                let request = authorization?.request(for: url) ?? URLRequest(url: url)
+                fetched = try await redirectSession.data(for: request)
             }
             let (data, response) = fetched
             result.responseTime = Date().timeIntervalSince(start)
@@ -712,7 +719,7 @@ final class SpiderCrawler: @unchecked Sendable {
     }
     private func fetchViaCDP(url: URL, depth: Int, rootHost: String, settings: CrawlSettings, htmlAnalysisGate: HTMLAnalysisGate) async -> CrawlRecord {
         let start = Date()
-        let check = await ChromeCDPSession.shared.verify(url)
+        let check = await ChromeCDPSession.shared.verify(url, auditToken: settings.xBDAuditToken, authorizedHost: rootHost, includeSubdomains: settings.crawlSubdomains)
         var result = CrawlRecord(url: url, kind: HTMLAnalyzer.isInternal(url, rootHost: rootHost, subdomains: settings.crawlSubdomains) ? .internalURL : .external, depth: depth)
         result.responseTime = Date().timeIntervalSince(start)
         result.statusCode = check.status; result.cdpStatus = check.status
@@ -773,9 +780,9 @@ final class SpiderCrawler: @unchecked Sendable {
     private static func isLikelyImageURL(_ url: URL) -> Bool {
         ["png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "ico", "bmp", "tif", "tiff"].contains(url.pathExtension.lowercased())
     }
-    private func measureWeight(_ input: CrawlRecord, session: URLSession, cache: ResourceMeasurementCache) async -> CrawlRecord {
+    private func measureWeight(_ input: CrawlRecord, session: URLSession, cache: ResourceMeasurementCache, authorization: ProjectAuditAuthorization?) async -> CrawlRecord {
         var result = input
-        let resources = await resourceSizes(input.pageResources, session: session, cache: cache)
+        let resources = await resourceSizes(input.pageResources, session: session, cache: cache, authorization: authorization)
         result.pageResources = resources
         func total(_ kind: String) -> Int { resources.filter { $0.kind == kind }.reduce(0) { $0 + $1.size } }
         result.imageResourceSize = total("Images")
@@ -794,7 +801,7 @@ final class SpiderCrawler: @unchecked Sendable {
     /// Page Weight uses the headers of every static resource referenced in the
     /// document. HEAD avoids downloading megabytes of assets; a response with
     /// no length stays visible in the resource list with an unknown (zero) size.
-    private func resourceSizes(_ resources: [PageResource], session: URLSession, cache: ResourceMeasurementCache) async -> [PageResource] {
+    private func resourceSizes(_ resources: [PageResource], session: URLSession, cache: ResourceMeasurementCache, authorization: ProjectAuditAuthorization?) async -> [PageResource] {
         // There are already four Page Weight workers and a global four-request
         // probe gate. A task group with one child for every asset can create
         // thousands of suspended tasks for a single category page, even though
@@ -805,7 +812,7 @@ final class SpiderCrawler: @unchecked Sendable {
         for resource in resources {
             var value = resource
             if let url = URL(string: resource.url) {
-                value.size = await cache.size(url: url, session: session)
+                value.size = await cache.size(url: url, session: session, authorization: authorization)
             }
             result.append(value)
         }

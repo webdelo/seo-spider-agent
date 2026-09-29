@@ -33,7 +33,7 @@ actor ChromeCDPSession {
         return AppResources.url(forResource: "chrome-cdp-bridge", withExtension: "mjs")
     }
 
-    func verify(_ url: URL) async -> ChromeCDPVerification {
+    func verify(_ url: URL, auditToken: String? = nil, authorizedHost: String? = nil, includeSubdomains: Bool = false) async -> ChromeCDPVerification {
         guard let helper = helperURL() else {
             return ChromeCDPVerification(status: nil, error: "Chrome fallback helper is unavailable.")
         }
@@ -47,7 +47,12 @@ actor ChromeCDPSession {
                 try? await Task.sleep(for: self?.requestTimeout ?? .seconds(55))
                 await self?.expireRequest(id)
             }
-            let payload: [String: String] = ["id": id, "url": url.absoluteString]
+            var payload: [String: String] = ["id": id, "url": url.absoluteString]
+            if let token = auditToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+                payload["xBDAuditToken"] = token
+                payload["auditHost"] = authorizedHost?.lowercased() ?? url.host?.lowercased() ?? ""
+                payload["auditSubdomains"] = includeSubdomains ? "true" : "false"
+            }
             guard let data = try? JSONSerialization.data(withJSONObject: payload) else {
                 pending.removeValue(forKey: id)?.resume(returning: ChromeCDPVerification(status: nil, error: "Unable to encode Chrome request.")); return
             }
@@ -130,7 +135,7 @@ actor ChromeFallbackQueue {
     }
     private func finished() -> Bool { closed && cursor == records.count }
 
-    func run(onRecord: @escaping @Sendable (CrawlRecord, ChromeCDPVerification) async -> Void, onProgress: @escaping @Sendable (Bool) async -> Void) async {
+    func run(auditToken: String?, authorizedHost: String, includeSubdomains: Bool, onRecord: @escaping @Sendable (CrawlRecord, ChromeCDPVerification) async -> Void, onProgress: @escaping @Sendable (Bool) async -> Void) async {
         await withTaskGroup(of: Void.self) { group in
             // The CDP bridge deliberately owns one rendered tab. A single
             // producer prevents a second request from spending its timeout
@@ -142,7 +147,7 @@ actor ChromeFallbackQueue {
                             if await self.finished() { return }
                             try? await Task.sleep(for: .milliseconds(180)); continue
                         }
-                        let check = await ChromeCDPSession.shared.verify(original.url)
+                        let check = await ChromeCDPSession.shared.verify(original.url, auditToken: auditToken, authorizedHost: authorizedHost, includeSubdomains: includeSubdomains)
                         var verified = original
                         verified.cdpStatus = check.status
                         if check.status != nil { verified.transportUsed = "cdp" }

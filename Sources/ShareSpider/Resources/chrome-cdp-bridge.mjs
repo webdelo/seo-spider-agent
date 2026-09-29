@@ -14,7 +14,9 @@ let connecting;
 const pageSlots = [];
 const pageWaiters = [];
 const maxConcurrentPages = 2;
-const inspectionTimeoutMilliseconds = 30_000;
+// A challenged page may need the initial navigation, a short cookie-setting
+// pause and one retry. Keep the outer deadline long enough for that sequence.
+const inspectionTimeoutMilliseconds = 45_000;
 
 async function debuggerEndpoint(port) {
   const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(3_000) });
@@ -114,10 +116,33 @@ async function inspect(request) {
   let discardSlot = false;
   try {
     slot = await acquirePage();
-    const { response, html } = await withDeadline(async () => ({
-      response: await slot.page.goto(request.url, { waitUntil: 'domcontentloaded', timeout: 20_000 }),
-      html: await slot.page.content()
-    }), inspectionTimeoutMilliseconds);
+    const { response, html } = await withDeadline(async () => {
+      let latestDocumentResponse;
+      const observeDocument = candidate => {
+        if (candidate.frame() === slot.page.mainFrame() && candidate.request().resourceType() === 'document') {
+          latestDocumentResponse = candidate;
+        }
+      };
+      slot.page.on('response', observeDocument);
+      try {
+        let response = await slot.page.goto(request.url, { waitUntil: 'domcontentloaded', timeout: 20_000 });
+        if ((response?.status() ?? 0) >= 400) {
+          // JS/WAF challenge pages commonly install a cookie and reload a few
+          // seconds later. Keep the tab alive, then make one explicit retry if
+          // the automatic navigation did not reach a successful document.
+          await slot.page.waitForTimeout(3_500);
+          response = latestDocumentResponse ?? response;
+          if ((response?.status() ?? 0) >= 400) {
+            response = await slot.page.goto(request.url, { waitUntil: 'domcontentloaded', timeout: 20_000 });
+            await slot.page.waitForTimeout(750);
+            response = latestDocumentResponse ?? response;
+          }
+        }
+        return { response, html: await slot.page.content() };
+      } finally {
+        slot.page.off('response', observeDocument);
+      }
+    }, inspectionTimeoutMilliseconds);
     // Keep the IPC response bounded. Status verification remains useful even
     // when a rare HTML document is too large to send back for parsing.
     const body = Buffer.byteLength(html) <= 4 * 1024 * 1024 ? Buffer.from(html).toString('base64') : '';

@@ -342,6 +342,7 @@ final class SpiderCrawler: @unchecked Sendable {
 
     func crawl(seeds: [URL], mode: CrawlMode, settings: CrawlSettings, onRecord: @escaping @Sendable (CrawlRecord) async -> Void, onQueue: @escaping @Sendable (Int) async -> Void, onStages: @escaping @Sendable (CrawlStageProgress) async -> Void = { _ in }, onDiagnostic: @escaping @Sendable (CrawlRecord, String) async -> Void = { _, _ in }) async {
         guard let rootHost = seeds.first?.host?.lowercased() else { return }
+        let seedURLs = Set(seeds.map(\.absoluteString))
         let coordinator = CrawlCoordinator(limit: settings.maxURLs)
         await control.set(coordinator)
         defer { Task { await self.control.clear(coordinator) } }
@@ -483,12 +484,38 @@ final class SpiderCrawler: @unchecked Sendable {
                         if plan.transport == .http, !record.error.isEmpty || (record.statusCode ?? 0) >= 400 {
                             await onDiagnostic(record, "http-response-anomaly")
                         }
-                        if plan.transport == .http, !forceHTTPResource, Self.needsChromeVerification(record) {
+                        if plan.transport == .http, !forceHTTPResource,
+                           Self.needsChromeVerification(record, isSeed: seedURLs.contains(url.absoluteString)) {
                             await onDiagnostic(record, "http-anomaly-before-chrome-fallback")
-                            record.originalStatus = record.statusCode
-                            record.verificationResult = "Chrome verification queued"
-                            await fallbackQueue.enqueue(record)
-                            await weights.fallbackQueued()
+                            if seedURLs.contains(url.absoluteString) {
+                                // The first page is special: the crawl cannot discover anything
+                                // until it has a real document. Verify it inline so a WAF's fake
+                                // 403/404/5xx cannot finish the run before Chrome supplies the DOM.
+                                let original = record
+                                await weights.fallbackQueued()
+                                let browserRecord = await self.fetchViaCDP(url: url, depth: depth, rootHost: rootHost, settings: settings, htmlAnalysisGate: htmlAnalysisGate)
+                                if browserRecord.isVerifiedViaChrome {
+                                    record = browserRecord
+                                    record.originalStatus = original.statusCode
+                                    record.robotsBlockedBy = original.robotsBlockedBy
+                                    record.foundOnURLs = original.foundOnURLs
+                                    record.inSitemap = original.inSitemap
+                                } else {
+                                    record.originalStatus = original.statusCode
+                                    record.cdpStatus = browserRecord.cdpStatus
+                                    record.verificationResult = browserRecord.verificationResult
+                                    if !browserRecord.error.isEmpty {
+                                        record.error = browserRecord.error
+                                    }
+                                }
+                                await weights.fallbackCompleted(verified: record.isVerifiedViaChrome)
+                                await onDiagnostic(record, "chrome-seed-verification-result")
+                            } else {
+                                record.originalStatus = record.statusCode
+                                record.verificationResult = "Chrome verification queued"
+                                await fallbackQueue.enqueue(record)
+                                await weights.fallbackQueued()
+                            }
                         }
                         await onRecord(record)
                         if record.isSEOPage { await weights.append(record) }
@@ -605,9 +632,10 @@ final class SpiderCrawler: @unchecked Sendable {
             }
             // A normal form often contains strings such as `recaptcha` or
             // `input_phone_recaptcha`; they are not evidence of a block. Only
-            // mark a successful document as WAF when the page itself has the
-            // narrow shape of a provider challenge.
-            if (200...299).contains(result.statusCode ?? 0), let body = String(data: data.prefix(512_000), encoding: .utf8), Self.looksLikeWAF(body) {
+            // mark a document as WAF when the page itself has the narrow shape
+            // of a provider challenge. Some providers deliberately return a
+            // fake 404/503, so challenge detection must not be limited to 2xx.
+            if let body = String(data: data.prefix(512_000), encoding: .utf8), Self.looksLikeWAF(body) {
                 result.suspectedWAF = true
             }
             // Error responses for image URLs are often HTML error templates. They are resources, not SEO pages.
@@ -652,9 +680,9 @@ final class SpiderCrawler: @unchecked Sendable {
         return lhs == rhs
     }
 
-    private static func needsChromeVerification(_ record: CrawlRecord) -> Bool {
+    private static func needsChromeVerification(_ record: CrawlRecord, isSeed: Bool = false) -> Bool {
         let status = record.statusCode ?? 0
-        return [403, 429].contains(status) || (500...599).contains(status) || record.suspectedWAF || !record.error.isEmpty
+        return [403, 429].contains(status) || (isSeed && status == 404) || (500...599).contains(status) || record.suspectedWAF || !record.error.isEmpty
     }
     private static func looksLikeWAF(_ html: String) -> Bool {
         // Challenge pages identify themselves at the beginning of the HTML.

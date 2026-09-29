@@ -13,7 +13,10 @@ let dedicatedChrome;
 let connecting;
 const pageSlots = [];
 const pageWaiters = [];
-const maxConcurrentPages = 2;
+// One rendered page is enough for the fallback crawler. Multiple tabs make
+// Chrome run several renderer processes at full speed and compete with the
+// Swift crawl queue for CPU.
+const maxConcurrentPages = 1;
 // A challenged page may need the initial navigation, a short cookie-setting
 // pause and one retry. Keep the outer deadline long enough for that sequence.
 const inspectionTimeoutMilliseconds = 45_000;
@@ -61,6 +64,13 @@ async function connect() {
     try { browser = await connectPort(9223); }
     catch { browser = await startDedicatedChrome(); }
     context = browser.contexts()[0] ?? await browser.newContext();
+    // Chrome intentionally survives app restarts to preserve challenge
+    // cookies. CDP tabs do too, and without cleanup every run used to leave
+    // more loaded pages, iframes and timers behind until later inspections
+    // timed out. This profile belongs exclusively to the crawler (port 9223),
+    // so closing its stale pages cannot touch the user's normal or GSC Chrome.
+    const stalePages = context.pages();
+    await Promise.allSettled(stalePages.map(page => page.close({ runBeforeUnload: false })));
     browser.on('disconnected', () => {
       browser = undefined; context = undefined; pageSlots.length = 0;
     });
@@ -76,7 +86,21 @@ async function acquirePage() {
     if (pageSlots.length < maxConcurrentPages) {
       const slot = { page: undefined, busy: true };
       pageSlots.push(slot);
-      try { slot.page = await context.newPage(); return slot; }
+      try {
+        slot.page = await context.newPage();
+        // The crawler needs the document, scripts, styles and API requests to
+        // pass JS/WAF challenges and discover rendered links. Pixels and font
+        // files do not affect that result, but can dominate CPU, memory and
+        // bandwidth on image-heavy sites.
+        await slot.page.route('**/*', route => {
+          const resourceType = route.request().resourceType();
+          if (resourceType === 'image' || resourceType === 'media' || resourceType === 'font') {
+            return route.abort();
+          }
+          return route.continue();
+        });
+        return slot;
+      }
       catch (error) { pageSlots.splice(pageSlots.indexOf(slot), 1); throw error; }
     }
     // A signal rather than a slot lets a discarded page be replaced cleanly.
@@ -84,7 +108,11 @@ async function acquirePage() {
   }
 }
 
-function releasePage(slot) {
+async function releasePage(slot) {
+  // Do not leave the last inspected site's timers, animations and workers
+  // running after the crawl is stopped. The browser context keeps challenge
+  // cookies, while an empty tab drops the site's ongoing CPU workload.
+  try { await slot.page.goto('about:blank', { waitUntil: 'commit', timeout: 2_000 }); } catch {}
   slot.busy = false;
   pageWaiters.shift()?.();
 }
@@ -161,7 +189,7 @@ async function inspect(request) {
   } finally {
     if (slot) {
       if (discardSlot) await discardPage(slot);
-      else releasePage(slot);
+      else await releasePage(slot);
     }
   }
 }
@@ -170,7 +198,7 @@ const input = readline.createInterface({ input: process.stdin, crlfDelay: Infini
 for await (const line of input) {
   try {
     const request = JSON.parse(line);
-    // A fixed two-tab pool keeps CDP bounded while preserving one profile and
+    // A fixed one-tab pool keeps CDP bounded while preserving one profile and
     // its cookies for the complete crawl.
     void inspect(request);
   } catch (error) {

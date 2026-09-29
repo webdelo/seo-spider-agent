@@ -338,7 +338,37 @@ final class CrawlViewModel: ObservableObject {
     /// Full donor-profile work is intentionally excluded: it starts only from
     /// the Backlinks tab and never overlaps a crawl.
     private func launchConfiguredIntegrationsAtCrawlStart() {
-        if settings.enableGSCChromeReports { syncGSCPageIndexingThroughChrome() }
+        guard settings.enableGSCChromeReports else { return }
+        let target = startText
+        guard SearchConsoleAuth.shared.isConnected else {
+            gscChromeStage = "Google Search Console: skipped — account is not connected"
+            searchConsoleMessage = "Search Console skipped: connect an account in Settings → Integrations."
+            return
+        }
+        // Do not open the visible GSC Chrome window merely to learn that the
+        // current client site is not owned by the connected account. The API
+        // property list provides that answer first and has a bounded timeout.
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let token = try await SearchConsoleAuth.shared.accessToken()
+                let properties = try await SearchConsoleInspectionService.accessibleProperties(accessToken: token)
+                guard self.startText == target else { return }
+                let qualified = target.contains("://") ? target : "https://\(target)"
+                guard let url = URL(string: qualified),
+                      SearchConsoleInspectionService.siteProperty(for: url, accessibleProperties: properties) != nil else {
+                    self.gscAccessDeniedTarget = self.gscTargetKey(target)
+                    self.gscChromeStage = "Google Search Console: skipped — no accessible property for this site"
+                    self.searchConsoleMessage = "Search Console skipped: the connected account has no property for \(self.gscTargetKey(target))."
+                    return
+                }
+                self.syncGSCPageIndexingThroughChrome()
+            } catch {
+                guard self.startText == target else { return }
+                self.gscChromeStage = "Google Search Console: skipped — \(error.localizedDescription)"
+                self.searchConsoleMessage = "Search Console skipped: \(error.localizedDescription)"
+            }
+        }
     }
 
     /// A second crawl can be started while PageSpeed/GSC is still finishing the

@@ -20,7 +20,10 @@ actor ChromeCDPSession {
     private var input: FileHandle?
     private var pending: [String: CheckedContinuation<ChromeCDPVerification, Never>] = [:]
     private var outputBuffer = Data()
-    private let requestTimeout: Duration = .seconds(35)
+    // The helper may wait through a JS challenge and make one retry. Keep the
+    // Swift guard longer than the helper's 45-second deadline so its concrete
+    // result/error wins instead of an earlier generic timeout.
+    private let requestTimeout: Duration = .seconds(55)
 
     private func helperURL() -> URL? {
         if let resources = Bundle.main.resourceURL {
@@ -41,7 +44,7 @@ actor ChromeCDPSession {
         return await withCheckedContinuation { continuation in
             pending[id] = continuation
             Task { [weak self] in
-                try? await Task.sleep(for: self?.requestTimeout ?? .seconds(35))
+                try? await Task.sleep(for: self?.requestTimeout ?? .seconds(55))
                 await self?.expireRequest(id)
             }
             let payload: [String: String] = ["id": id, "url": url.absoluteString]

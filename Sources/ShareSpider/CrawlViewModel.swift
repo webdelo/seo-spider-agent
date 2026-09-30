@@ -123,6 +123,18 @@ final class CrawlViewModel: ObservableObject {
     private var pendingRecordFlush: Task<Void, Never>?
     private var pendingSummaryRefresh: Task<Void, Never>?
     private var pendingRecords: [CrawlRecord] = []
+    /// Publishing the complete record array is intentionally much less frequent
+    /// than network callbacks. SwiftUI tables otherwise refilter and redraw the
+    /// entire crawl result for every small group of responses.
+    private let recordFlushBatchSize = 200
+    private let largeCrawlRecordThreshold = 5_000
+    private let regularRecordFlushDelay: Duration = .seconds(1)
+    private let largeCrawlRecordFlushDelay: Duration = .seconds(2)
+    /// IssueBuilder and OverviewBuilder scan the whole result set many times.
+    /// A long interval keeps a live crawl informative without occupying a CPU
+    /// core continuously. The final summaries are still generated immediately.
+    private let activeCrawlSummaryDelay: Duration = .seconds(45)
+    private let idleSummaryDelay: Duration = .seconds(1)
     private var recordIndexByURL: [String: Int] = [:]
     private var inlinkCounts: [String: Int] = [:]
     private var cachedErrors = 0
@@ -459,9 +471,16 @@ final class CrawlViewModel: ObservableObject {
     /// committed in short batches while preserving their crawl order.
     private func enqueue(_ record: CrawlRecord, maximum: Int) {
         pendingRecords.append(record)
+        if pendingRecords.count >= recordFlushBatchSize {
+            flushPendingRecords(maximum: maximum)
+            return
+        }
         guard pendingRecordFlush == nil else { return }
+        let delay = records.count + pendingRecords.count >= largeCrawlRecordThreshold
+            ? largeCrawlRecordFlushDelay
+            : regularRecordFlushDelay
         pendingRecordFlush = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
+            try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
             self?.flushPendingRecords(maximum: maximum)
         }
@@ -598,22 +617,28 @@ final class CrawlViewModel: ObservableObject {
 
     private func scheduleSummaryRefresh() {
         // Throttle rather than debounce: a continuous crawl must still refresh
-        // its counters periodically, but never more than once per short interval.
+        // its reports periodically, but IssueBuilder/OverviewBuilder must not
+        // consume a CPU core continuously on large sites.
         guard pendingSummaryRefresh == nil else { return }
-        let snapshot = records
-        let siteReport = gscSiteReport
-        let vitals = gscCoreWebVitalsReport
-        let backlinks = backlinkReport
+        let delay = state == .crawling || state == .paused
+            ? activeCrawlSummaryDelay
+            : idleSummaryDelay
         pendingSummaryRefresh = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled else { return }
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            // Capture the newest batch after the throttle interval rather than
+            // keeping a large, stale CrawlRecord array alive during the wait.
+            let snapshot = self.records
+            let siteReport = self.gscSiteReport
+            let vitals = self.gscCoreWebVitalsReport
+            let backlinks = self.backlinkReport
             let summaries = await Task.detached(priority: .utility) {
                 (IssueBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals), OverviewBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals) + BacklinkOverviewBuilder.make(snapshot, report: backlinks))
             }.value
             guard !Task.isCancelled else { return }
-            self?.issues = summaries.0
-            self?.overview = summaries.1
-            self?.pendingSummaryRefresh = nil
+            self.issues = summaries.0
+            self.overview = summaries.1
+            self.pendingSummaryRefresh = nil
         }
     }
 
@@ -627,6 +652,11 @@ final class CrawlViewModel: ObservableObject {
     /// large websites. Running it outside the main actor means the two remote
     /// post-crawl checks can begin immediately instead of waiting for it.
     private func finishSummariesInBackground(records snapshot: [CrawlRecord], startURL: String) {
+        // A throttled in-progress refresh may still be sleeping when the crawl
+        // ends. Cancel it so it cannot overwrite the immediate final report
+        // with an older snapshot.
+        pendingSummaryRefresh?.cancel()
+        pendingSummaryRefresh = nil
         Task { [weak self, snapshot, startURL] in
             let started = Date()
             let siteReport = self?.gscSiteReport

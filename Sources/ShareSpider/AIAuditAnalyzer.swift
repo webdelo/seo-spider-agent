@@ -89,34 +89,8 @@ enum AIAuditAnalyzer {
     }
     private static func codexRequest(system: String, user: String) async throws -> String {
         let prompt = "\(system)\n\n\(user)"
-        guard let answer = await Task.detached(priority: .utility, operation: {
-            guard let executable = codexExecutableURL() else { return nil as String? }
-            let process = Process(), output = Pipe()
-            let resultURL = FileManager.default.temporaryDirectory.appendingPathComponent("sharespider-ai-\(UUID().uuidString).txt")
-            defer { try? FileManager.default.removeItem(at: resultURL) }
-            process.executableURL = executable
-            // Finder-launched applications do not inherit a shell PATH.  Run the
-            // installed Codex binary directly and ask it to write only its final
-            // message, rather than the CLI session log, to the audit.
-            process.arguments = ["exec", "--sandbox", "danger-full-access", "--skip-git-repo-check", "--ephemeral", "--output-last-message", resultURL.path, prompt]
-            process.standardOutput = output
-            do { try process.run() } catch { return nil }
-            let deadline = Date().addingTimeInterval(300)
-            while process.isRunning && Date() < deadline { try? await Task.sleep(for: .milliseconds(100)) }
-            if process.isRunning { process.terminate(); return nil as String? }
-            guard process.terminationStatus == 0 else { return nil }
-            return try? String(contentsOf: resultURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-        }).value, !answer.isEmpty else { throw AnalysisError.requestFailed }
+        guard let answer = await CodexCLI.run(prompt: prompt), !answer.isEmpty else { throw AnalysisError.requestFailed }
         return answer
-    }
-    private nonisolated static func codexExecutableURL() -> URL? {
-        let paths = [
-            "/Applications/ChatGPT.app/Contents/Resources/codex",
-            "/Applications/Codex.app/Contents/Resources/codex",
-            "/opt/homebrew/bin/codex",
-            "/usr/local/bin/codex"
-        ]
-        return paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map(URL.init(fileURLWithPath:))
     }
     private static func makeReport(data: AIAuditReportData, startURL: String, backlink: String, technical: String, gsc: String, summary: String, holisticOpinion: String = "", developerBrief: String = "", customAnalyses: [AICodexAnalyst.CustomAnalysis] = [], verifiedSummary: String = "") -> AIAuditReport {
         AIAuditReport(siteURL: startURL, generatedAt: Date(), backlinkAnalysis: backlink, technicalAnalysis: technical, searchConsoleAnalysis: gsc, executiveSummary: summary, holisticOpinion: holisticOpinion, developerBrief: developerBrief, findings: fixedFindings(data), crawlSummary: data.crawlSummary, backlinkSummary: data.backlinkSummary, searchConsoleSummary: data.searchConsoleSummary, backlinkProfileDetail: data.backlinkProfile, technicalIssuesDetail: data.technicalErrors, searchConsoleErrorsDetail: data.searchConsoleErrors, customAnalyses: customAnalyses, verifiedSummary: verifiedSummary)

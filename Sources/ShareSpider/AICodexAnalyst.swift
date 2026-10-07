@@ -97,27 +97,7 @@ enum AICodexAnalyst {
         return result
     }
     private static func runCodex(_ prompt: String) async -> String? {
-        await Task.detached(priority: .utility) {
-            let paths = [
-                "/Applications/ChatGPT.app/Contents/Resources/codex",
-                "/Applications/Codex.app/Contents/Resources/codex",
-                "/opt/homebrew/bin/codex",
-                "/usr/local/bin/codex"
-            ]
-            guard let path = paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return nil }
-            let process = Process(), output = Pipe(), error = Pipe()
-            let resultURL = FileManager.default.temporaryDirectory.appendingPathComponent("sharespider-ai-custom-\(UUID().uuidString).txt")
-            defer { try? FileManager.default.removeItem(at: resultURL) }
-            process.executableURL = URL(fileURLWithPath: path)
-            process.arguments = ["exec", "--sandbox", "danger-full-access", "--skip-git-repo-check", "--ephemeral", "--output-last-message", resultURL.path, prompt]
-            process.standardOutput = output; process.standardError = error
-            do { try process.run() } catch { return nil }
-            let deadline = Date().addingTimeInterval(300)
-            while process.isRunning && Date() < deadline { try? await Task.sleep(for: .milliseconds(100)) }
-            if process.isRunning { process.terminate(); return nil }
-            guard process.terminationStatus == 0 else { return nil }
-            return try? String(contentsOf: resultURL, encoding: .utf8)
-        }.value
+        await CodexCLI.run(prompt: prompt)
     }
 }
 

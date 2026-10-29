@@ -62,11 +62,7 @@ final class LicenseManager: ObservableObject {
             state = .signedOut; message = "Activate ShareSpider before starting a crawl."; return false
         }
         do {
-            let reply: ValidationResponse = try await post("/v1/validate", payload: ValidateRequest(deviceId: try Self.deviceID()), bearer: session.token)
-            var updated = session
-            updated.token = reply.token
-            updated.expiresAt = Date().addingTimeInterval(reply.expiresIn)
-            updated.lastValidatedAt = Date()
+            let updated = try await validateOrRenew(session)
             save(updated); self.session = updated
             state = .licensed; message = "Licence active"; return true
         } catch {
@@ -95,11 +91,7 @@ final class LicenseManager: ObservableObject {
 
     private func validateExistingSession(_ current: StoredSession) async {
         do {
-            let reply: ValidationResponse = try await post("/v1/validate", payload: ValidateRequest(deviceId: try Self.deviceID()), bearer: current.token)
-            var updated = current
-            updated.token = reply.token
-            updated.expiresAt = Date().addingTimeInterval(reply.expiresIn)
-            updated.lastValidatedAt = Date()
+            let updated = try await validateOrRenew(current)
             save(updated); session = updated
             state = .licensed; message = "Licence active"
         } catch {
@@ -109,6 +101,25 @@ final class LicenseManager: ObservableObject {
                 signOut(message: "We could not verify this licence. Connect to the internet and sign in again.")
             }
         }
+    }
+
+    /// A regular validation rotates a live session. If that session has only
+    /// just expired, ask the Worker to renew its existing, still-active Mac
+    /// activation. The Worker accepts this only within its bounded recovery
+    /// window and rechecks the device and licence state server-side.
+    private func validateOrRenew(_ current: StoredSession) async throws -> StoredSession {
+        let deviceId = try Self.deviceID()
+        let reply: ValidationResponse
+        do {
+            reply = try await post("/v1/validate", payload: ValidateRequest(deviceId: deviceId), bearer: current.token)
+        } catch let error as LicenseError where error.isExpiredToken {
+            reply = try await post("/v1/renew", payload: ValidateRequest(deviceId: deviceId), bearer: current.token)
+        }
+        var updated = current
+        updated.token = reply.token
+        updated.expiresAt = Date().addingTimeInterval(reply.expiresIn)
+        updated.lastValidatedAt = Date()
+        return updated
     }
 
     private func post<Response: Decodable, Payload: Encodable>(_ path: String, payload: Payload, bearer: String? = nil) async throws -> Response {
@@ -154,6 +165,12 @@ final class LicenseManager: ObservableObject {
 
 private enum LicenseError: LocalizedError {
     case connection, deviceUnavailable, service(String)
+    var isExpiredToken: Bool {
+        if case .service(let message) = self {
+            return message == "Token expired."
+        }
+        return false
+    }
     var errorDescription: String? {
         switch self {
         case .connection: "Could not connect to the licence service."

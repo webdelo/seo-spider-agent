@@ -1,7 +1,11 @@
 // ShareSpider licence Worker — Cloudflare ES module.
 const text = new TextEncoder();
-const TOKEN_LIFETIME_SECONDS = 60 * 60 * 24 * 14;
-const VERSION = "2026-09-14.2";
+const TOKEN_LIFETIME_SECONDS = 60 * 60 * 24 * 30;
+// A signed token may recover an existing device activation for this long after
+// expiry.  The database still remains the source of truth: revoked devices and
+// inactive licences cannot be renewed.
+const TOKEN_RENEWAL_GRACE_SECONDS = 60 * 60 * 24 * 90;
+const VERSION = "2026-10-29.1";
 
 export default {
   async fetch(request, env) {
@@ -10,6 +14,7 @@ export default {
     try {
       if (request.method === "POST" && path === "/v1/activate") return await activate(request, env);
       if (request.method === "POST" && path === "/v1/validate") return await validate(request, env);
+      if (request.method === "POST" && path === "/v1/renew") return await renew(request, env);
       if (request.method === "POST" && path === "/v1/deactivate") return await deactivate(request, env);
       if (request.method === "POST" && path === "/v1/admin/licenses") return await provisionLicence(request, env);
       return error("Not found.", 404);
@@ -77,6 +82,28 @@ async function validate(request, env) {
   return json({ valid: true, token: await makeToken(env, claims.sub, deviceId), expiresIn: TOKEN_LIFETIME_SECONDS });
 }
 
+// Renewal is deliberately separate from validation.  It accepts a correctly
+// signed but expired token only for a bounded period, then verifies that its
+// original Mac activation and the licence remain active before rotating it.
+async function renew(request, env) {
+  const claims = await requireToken(request, env, { allowExpired: true });
+  await enforceRateLimit(request, env, `renew:${claims.deviceId}`);
+  const deviceId = String((await bodyJSON(request)).deviceId ?? "");
+  if (deviceId !== claims.deviceId) {
+    await auditEvent(env, claims.sub, claims.deviceId, "renew", "denied", "device-mismatch");
+    return error("Token belongs to a different device.", 401);
+  }
+  const activation = await env.DB.prepare(`SELECT a.email, a.revoked AS activation_revoked, l.status AS licence_status
+    FROM activations a LEFT JOIN licenses l ON l.email = a.email WHERE a.device_id = ?`).bind(deviceId).first();
+  if (!activation || activation.email !== claims.sub || activation.activation_revoked || activation.licence_status !== "active") {
+    await auditEvent(env, claims.sub, deviceId, "renew", "denied", "revoked-or-missing");
+    return error("Licence is no longer active.", 403);
+  }
+  await env.DB.prepare("UPDATE activations SET last_seen_at = CURRENT_TIMESTAMP WHERE device_id = ?").bind(deviceId).run();
+  await auditEvent(env, claims.sub, deviceId, "renew", "success", "expired-token-rotated");
+  return json({ valid: true, token: await makeToken(env, claims.sub, deviceId), expiresIn: TOKEN_LIFETIME_SECONDS });
+}
+
 async function deactivate(request, env) {
   const claims = await requireToken(request, env);
   await env.DB.prepare("UPDATE activations SET revoked = 1 WHERE device_id = ? AND email = ?").bind(claims.deviceId, claims.sub).run();
@@ -107,17 +134,22 @@ async function makeToken(env, email, deviceId) {
   const header = base64url(JSON.stringify({ alg: "HS256", typ: "JWT" })); const payload = base64url(JSON.stringify(claims));
   return `${header}.${payload}.${await sign(`${header}.${payload}`, env.JWT_SECRET)}`;
 }
-async function requireToken(request, env) {
+async function requireToken(request, env, { allowExpired = false } = {}) {
   const value = request.headers.get("Authorization") ?? ""; const token = value.startsWith("Bearer ") ? value.slice(7) : "";
   const [header, payload, signature, ...extra] = token.split(".");
   if (!header || !payload || !signature || extra.length || !constantTimeEqual(await sign(`${header}.${payload}`, env.JWT_SECRET), signature)) throw new PublicError("Invalid token.", 401);
   let claims; try { claims = JSON.parse(new TextDecoder().decode(fromBase64url(payload))); } catch (_) { throw new PublicError("Invalid token.", 401); }
-  if (!claims.sub || !claims.deviceId || !Number.isFinite(claims.exp) || claims.exp <= Date.now() / 1000) throw new PublicError("Token expired.", 401);
+  if (!claims.sub || !claims.deviceId || !Number.isFinite(claims.exp)) throw new PublicError("Invalid token.", 401);
+  const now = Math.floor(Date.now() / 1000);
+  if (claims.exp <= now) {
+    if (!allowExpired) throw new PublicError("Token expired.", 401);
+    if (now - claims.exp > TOKEN_RENEWAL_GRACE_SECONDS) throw new PublicError("Token renewal window expired. Activate ShareSpider again.", 401);
+  }
   return claims;
 }
 async function activationCodeHash(value) {
   const code = String(value ?? "").trim().toUpperCase().replace(/\s+/g, "");
-  if ч(!/^SS(?:-[A-Z0-9]{4}){8}$/.test(code)) throw new PublicError("Activation code format is invalid.", 400);
+  if (!/^SS(?:-[A-Z0-9]{4}){8}$/.test(code)) throw new PublicError("Activation code format is invalid.", 400);
   return [...new Uint8Array(await crypto.subtle.digest("SHA-256", text.encode(code)))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 async function sign(value, secret) {

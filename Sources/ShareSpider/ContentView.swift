@@ -19,6 +19,15 @@ private enum BrandAssets {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         return NSImage(contentsOf: url)
     }()
+
+    static let webdeloStudioLogo: NSImage? = {
+        guard let resources = Bundle.main.resourceURL else { return nil }
+        let url = resources
+            .appendingPathComponent("SEOSpiderAgent_ShareSpider.bundle", isDirectory: true)
+            .appendingPathComponent("webdelo-studio-logo.png")
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return NSImage(contentsOf: url)
+    }()
 }
 
 struct BrandLogo: View {
@@ -36,6 +45,18 @@ struct BrandLogo: View {
             Text("SEO Spider Agent")
                 .font(.headline)
                 .accessibilityLabel("SEO Spider Agent")
+        }
+    }
+}
+
+struct WebdeloStudioLogo: View {
+    var body: some View {
+        if let image = BrandAssets.webdeloStudioLogo {
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 104, height: 34)
+                .accessibilityLabel("Webdelo Studio")
         }
     }
 }
@@ -148,6 +169,7 @@ struct ScenariosView: View {
 struct ProjectJournalView: View {
     @ObservedObject var model: CrawlViewModel
     @ObservedObject var journal: ProjectJournalStore
+    var embedded = false
     @Environment(\.dismiss) private var dismiss
     @State private var selectedID: UUID?
     @State private var name = ""
@@ -160,11 +182,38 @@ struct ProjectJournalView: View {
     @State private var scheduleStatus = ""
     @State private var auditToken = ""
     @State private var auditTokenStatus = ""
+    @State private var selectedJournalSection: String?
     private var selected: SEOProject? { journal.projects.first { $0.id == selectedID } ?? journal.projects.first }
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if embedded {
+            journalContent
+                .padding(20)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .onAppear { syncSchedule() }
+                .onChange(of: selectedID) { _, _ in syncSchedule() }
+        } else {
+            journalContent
+                .padding(20)
+                .frame(width: 930, height: 720)
+                .overlay(alignment: .topTrailing) {
+                    Button("Close", systemImage: "xmark") { dismiss() }
+                        .buttonStyle(.bordered)
+                        .padding(16)
+                        .accessibilityLabel("Close projects")
+                }
+                .onAppear { syncSchedule() }
+                .onChange(of: selectedID) { _, _ in syncSchedule() }
+        }
+    }
+
+    private var journalContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack { Label("Projects and error journal", systemImage: "folder.badge.gearshape").font(.title2.weight(.semibold)); Spacer() }
+            HStack {
+                Label("Projects and error journal", systemImage: "folder.badge.gearshape").font(.title2.weight(.semibold))
+                Spacer()
+                if embedded { Text("Select a project to review its history and findings.").font(.caption).foregroundStyle(.secondary) }
+            }
             HStack(alignment: .top, spacing: 14) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Projects").font(.headline)
@@ -180,7 +229,7 @@ struct ProjectJournalView: View {
                                 }.buttonStyle(.plain)
                             }
                         }.padding(.trailing, 5)
-                    }.frame(width: 245, height: 395).overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
+                    }.frame(width: 245).frame(maxHeight: .infinity).overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
                     Divider()
                     TextField("Project name", text: $name)
                     TextField("Start URL", text: $url)
@@ -202,8 +251,7 @@ struct ProjectJournalView: View {
                 ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 10) {
                     if let project = selected {
-                        HStack { VStack(alignment: .leading) { Text(project.name).font(.title3.weight(.semibold)); Text(project.startURL).foregroundStyle(.secondary) }; Spacer(); Button("Run project") { model.start(project: project); dismiss() }.buttonStyle(.borderedProminent); Button(role: .destructive) { journal.remove(project); selectedID = journal.projects.first?.id } label: { Image(systemName: "trash") }.buttonStyle(.borderless) }
-                            .padding(.trailing, 120)
+                        HStack { VStack(alignment: .leading) { Text(project.name).font(.title3.weight(.semibold)); Text(project.startURL).foregroundStyle(.secondary) }; Spacer(); Button("Run project") { run(project) }.buttonStyle(.borderedProminent); Button(role: .destructive) { journal.remove(project); selectedID = journal.projects.first?.id } label: { Image(systemName: "trash") }.buttonStyle(.borderless) }
                         Text("Latest check: \(project.latestRun?.date.formatted(date: .abbreviated, time: .shortened) ?? "not run yet") · \(project.latestRun?.urlCount ?? 0) URLs").font(.caption).foregroundStyle(.secondary)
                         VStack(alignment: .leading, spacing: 5) {
                             Text("X-BD-Audit token").font(.subheadline.weight(.semibold))
@@ -242,18 +290,10 @@ struct ProjectJournalView: View {
                 }
             }
         }
-        .padding(20).frame(width: 930, height: 720)
-        .overlay(alignment: .topTrailing) {
-            Button("Close", systemImage: "xmark") { dismiss() }
-                .buttonStyle(.bordered)
-                .padding(16)
-                .accessibilityLabel("Close projects")
-        }
-        .onAppear { syncSchedule() }
-        .onChange(of: selectedID) { _, _ in syncSchedule() }
     }
 
-    private func select(_ project: SEOProject) { selectedID = project.id; syncSchedule(for: project) }
+    private func select(_ project: SEOProject) { selectedID = project.id; selectedJournalSection = nil; syncSchedule(for: project) }
+    private func run(_ project: SEOProject) { model.start(project: project); if !embedded { dismiss() } }
     private func syncSchedule(for project: SEOProject? = nil) {
         let value = project ?? selected
         regularEnabled = value?.regularCheckTime != nil
@@ -280,28 +320,57 @@ struct ProjectJournalView: View {
 
     @ViewBuilder private func errorHistoryTable(_ project: SEOProject) -> some View {
         let runs = project.runs.sorted { $0.date > $1.date }
-        let rows = journalRows(runs)
-        ScrollView(.horizontal, showsIndicators: true) {
-            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 7) {
-                GridRow {
-                    Text("Issue").fontWeight(.semibold).frame(width: 290, alignment: .leading)
-                    ForEach(runs) { run in
-                        Text(compactDate(run.date))
-                            .fontWeight(.semibold).frame(width: 108, alignment: .leading).lineLimit(1)
-                    }
-                }
-                ForEach(rows, id: \.label) { row in
-                    GridRow {
-                        Text(row.label).frame(width: 290, alignment: .leading).lineLimit(1).truncationMode(.tail)
-                        ForEach(runs) { run in
-                            Text(row.value(run))
-                                .monospacedDigit().frame(width: 108, alignment: .leading)
+        let sections = journalSections(runs)
+        let active = sections.first { $0.id == selectedJournalSection } ?? sections.first
+        HStack(alignment: .top, spacing: 14) {
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Journal sections").font(.subheadline.weight(.semibold))
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        ForEach(sections) { section in
+                            Button { selectedJournalSection = section.id } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(section.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                                    Text(section.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 9).padding(.vertical, 8)
+                                .background((active?.id == section.id ? Color.accentColor.opacity(0.14) : Color.clear), in: RoundedRectangle(cornerRadius: 7))
+                            }.buttonStyle(.plain)
                         }
                     }
                 }
             }
-            .font(.body)
-            .padding(.bottom, 3)
+            .frame(width: 220, alignment: .leading)
+            .padding(9)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                if let active {
+                    Text(active.title).font(.headline)
+                    Text(active.subtitle).font(.caption).foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 0) {
+                            GridRow {
+                                Text("Metric").fontWeight(.semibold).frame(width: 310, alignment: .leading)
+                                ForEach(runs) { run in
+                                    Text(compactDate(run.date)).fontWeight(.semibold).frame(width: 108, alignment: .leading).lineLimit(1)
+                                }
+                            }
+                            ForEach(Array(active.rows.enumerated()), id: \.element.label) { index, row in
+                                GridRow {
+                                    Text(row.label).frame(width: 310, alignment: .leading).lineLimit(2).truncationMode(.tail)
+                                    ForEach(runs) { run in
+                                        Text(row.value(run)).monospacedDigit().frame(width: 108, alignment: .leading)
+                                    }
+                                }
+                                .padding(.vertical, 6)
+                                .background(index.isMultiple(of: 2) ? Color.secondary.opacity(0.055) : Color.clear)
+                            }
+                        }.font(.body).padding(.bottom, 3)
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
         }
         Text("Latest check is the first column; prior checks remain to the right for comparison.").font(.caption).foregroundStyle(.secondary)
     }
@@ -310,21 +379,33 @@ struct ProjectJournalView: View {
         var label: String
         var value: (ProjectRun) -> String
     }
+    private struct JournalSection: Identifiable {
+        var id: String { title }
+        var title: String
+        var subtitle: String
+        var rows: [JournalRow]
+    }
     private func compactDate(_ date: Date) -> String {
         let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.dateFormat = "dd.MM.yy"
         return formatter.string(from: date)
     }
-    private func journalRows(_ runs: [ProjectRun]) -> [JournalRow] {
-        var rows = Set(runs.flatMap { $0.errors.keys }).sorted().map { issue in JournalRow(label: issue) { $0.errors[issue].map(String.init) ?? "—" } }
+    private func journalSections(_ runs: [ProjectRun]) -> [JournalSection] {
+        // GSC Page Indexing values also exist as Issues for Overview/Issues.
+        // The source-specific Chrome section below is the single journal copy.
+        let technicalRows = Set(runs.flatMap { $0.errors.keys })
+            .filter { !$0.hasPrefix("GSC:") }
+            .sorted()
+            .map { issue in JournalRow(label: issue) { $0.errors[issue].map(String.init) ?? "—" } }
         func pendingStatus(_ run: ProjectRun) -> String {
             // A stopped app cannot finish an in-flight network task. Show a
             // truthful state instead of a permanent spinner in old journal rows.
             guard run.id == runs.first?.id, Date().timeIntervalSince(run.date) < 90 else { return "Not checked" }
             return "Checking…"
         }
+        var performanceRows: [JournalRow] = []
         func metric(_ label: String, _ strategy: String, _ value: @escaping (JournalPageSpeedMetric) -> String) {
             guard runs.contains(where: { $0.pageSpeed.contains { $0.strategy.lowercased() == strategy } }) else { return }
-            rows.append(JournalRow(label: "PageSpeed \(strategy.capitalized) · \(label)") { run in
+            performanceRows.append(JournalRow(label: "PageSpeed \(strategy.capitalized) · \(label)") { run in
                 // The crawl entry is written first, then PageSpeed updates it.
                 // Make that short interval explicit instead of showing a dash
                 // which looks like the check was silently skipped.
@@ -346,21 +427,17 @@ struct ProjectJournalView: View {
         // The public Search Console API exposes URL Inspection, rather than
         // the aggregate Page indexing chart.  State the inspected-crawl scope
         // in every row so these values are never mistaken for property totals.
-        let gsc: [(String, (JournalSearchConsoleSummary) -> Int)] = [
-            ("GSC · checked", { $0.checkedURLs }),
-            ("GSC · indexed", { $0.indexedURLs }),
-            ("GSC · excluded", { max(0, $0.checkedURLs - $0.indexedURLs) }),
-            ("GSC · 404", { $0.notFoundURLs }),
-            ("GSC · redirects", { $0.redirectURLs }),
-            ("GSC · canonical excluded", { $0.nonIndexedCanonicalURLs }),
-            ("GSC · 5xx", { $0.serverErrorURLs }),
-            ("GSC · indexing issues", { $0.indexingIssueURLs }),
-            ("GSC · robots blocked", { $0.robotsBlockedURLs ?? 0 }),
-            ("GSC · noindex", { $0.noindexURLs ?? 0 }),
-            ("GSC · mobile issues", { $0.mobileIssueURLs ?? 0 })
+        let gscAPI: [(String, (JournalSearchConsoleSummary) -> Int)] = [
+            ("Checked URLs", { $0.checkedURLs }), ("Indexed", { $0.indexedURLs }),
+            ("Excluded", { max(0, $0.checkedURLs - $0.indexedURLs) }), ("Not Found (404)", { $0.notFoundURLs }),
+            ("Redirects", { $0.redirectURLs }), ("Canonical exclusion", { $0.nonIndexedCanonicalURLs }),
+            ("Server errors (5xx)", { $0.serverErrorURLs }), ("Indexing issues", { $0.indexingIssueURLs }),
+            ("Blocked by robots.txt", { $0.robotsBlockedURLs ?? 0 }), ("Excluded by noindex", { $0.noindexURLs ?? 0 }),
+            ("Mobile issues", { $0.mobileIssueURLs ?? 0 })
         ]
-        for (name, extract) in gsc {
-            rows.append(JournalRow(label: name) { run in
+        var apiRows: [JournalRow] = []
+        for (name, extract) in gscAPI {
+            apiRows.append(JournalRow(label: name) { run in
                 if let summary = run.searchConsole {
                     if let reason = summary.unavailableReason, !reason.isEmpty {
                         if reason == "Checking…" { return "Checking…" }
@@ -377,48 +454,42 @@ struct ProjectJournalView: View {
         // interface through the dedicated local Chrome profile. It must never
         // be mistaken for the URL Inspection API rows above.
         let gscSite: [(String, String)] = [
-            ("GSC Page Indexing · indexed", "indexed"),
-            ("GSC Page Indexing · not indexed", "not-indexed"),
-            ("GSC Page Indexing · 404", "404"),
-            ("GSC Page Indexing · Soft 404", "soft404"),
-            ("GSC Page Indexing · page with redirect", "redirect"),
-            ("GSC Page Indexing · redirect error", "redirect-error"),
-            ("GSC Page Indexing · 5xx", "5xx"),
-            ("GSC Page Indexing · crawled, not indexed", "crawled-not-indexed"),
-            ("GSC Page Indexing · discovered, not indexed", "discovered-not-indexed"),
-            ("GSC Page Indexing · canonical issue", "canonical"),
-            ("GSC Page Indexing · robots blocked", "robots"),
-            ("GSC Page Indexing · noindex", "noindex"),
-            ("GSC Page Indexing · mobile issues", "mobile")
+            ("Indexed", "indexed"), ("Not indexed", "not-indexed"), ("Not Found (404)", "404"),
+            ("Soft 404", "soft404"), ("Page with redirect", "redirect"), ("Redirect error", "redirect-error"),
+            ("Server Error (5xx)", "5xx"), ("Crawled — currently not indexed", "crawled-not-indexed"),
+            ("Discovered — currently not indexed", "discovered-not-indexed"), ("Canonical issue", "canonical"),
+            ("Blocked by robots.txt", "robots"), ("Excluded by noindex", "noindex"), ("Mobile issues", "mobile")
         ]
+        var liveChromeRows: [JournalRow] = []
         for (name, key) in gscSite {
-            rows.append(JournalRow(label: name) { run in
+            liveChromeRows.append(JournalRow(label: name) { run in
                 guard let report = run.searchConsole?.siteReport else { return "—" }
                 return String(report.count(key))
             })
         }
-        rows.append(JournalRow(label: "GSC Core Web Vitals · mobile Poor") { run in
+        liveChromeRows.append(JournalRow(label: "Core Web Vitals · mobile Poor") { run in
             String(run.searchConsole?.coreWebVitalsReport?.metrics.filter { $0.group == "Poor" }.reduce(0) { $0 + $1.count } ?? 0)
         })
-        rows.append(JournalRow(label: "GSC Core Web Vitals · mobile Needs improvement") { run in
+        liveChromeRows.append(JournalRow(label: "Core Web Vitals · mobile Needs improvement") { run in
             String(run.searchConsole?.coreWebVitalsReport?.metrics.filter { $0.group == "Needs improvement" }.reduce(0) { $0 + $1.count } ?? 0)
         })
         let traffic: [(String, (JournalSearchConsoleTrafficSummary) -> String)] = [
-            ("GSC · Top 10 URLs", { String($0.visibleURLs) }),
-            ("GSC · URLs with clicks", { String($0.clickedURLs) }),
-            ("GSC · URLs without clicks", { String($0.zeroClickURLs) }),
-            ("GSC · past Top 20", { String($0.noVisibilityURLs) }),
-            ("GSC · no queries", { String($0.zeroQueryURLs) }),
-            ("GSC · top countries", { $0.topCountries.map { "\($0.code) \(Int(($0.share * 100).rounded()))%" }.joined(separator: " · ") })
+            ("Top 10 URLs", { String($0.visibleURLs) }),
+            ("URLs with clicks", { String($0.clickedURLs) }),
+            ("URLs without clicks", { String($0.zeroClickURLs) }),
+            ("Past Top 20", { String($0.noVisibilityURLs) }),
+            ("No queries", { String($0.zeroQueryURLs) }),
+            ("Top countries", { $0.topCountries.map { "\($0.code) \(Int(($0.share * 100).rounded()))%" }.joined(separator: " · ") })
         ]
         for (name, extract) in traffic {
-            rows.append(JournalRow(label: name) { run in
+            apiRows.append(JournalRow(label: name) { run in
                 guard let summary = run.searchConsole else { return SearchConsoleAuth.shared.isConnected ? pendingStatus(run) : "Not connected" }
                 return summary.traffic.map(extract) ?? "—"
             })
         }
+        var backlinkRows: [JournalRow] = []
         if runs.contains(where: { $0.backlinks != nil }) {
-            let backlinkRows: [(String, (JournalBacklinkSummary) -> String)] = [
+            let backlinkMetrics: [(String, (JournalBacklinkSummary) -> String)] = [
                 ("Backlinks · Domain Rank", { String($0.domainRank) }),
                 ("Backlinks · total", { String($0.backlinks) }),
                 ("Backlinks · referring domains", { String($0.referringDomains) }),
@@ -426,9 +497,18 @@ struct ProjectJournalView: View {
                 ("Backlinks · spam score", { String($0.spamScore) }),
                 ("Backlinks · enriched URLs", { "\($0.enrichedURLs) / \($0.totalURLs)" })
             ]
-            for (name, extract) in backlinkRows { rows.append(JournalRow(label: name) { run in run.backlinks.map(extract) ?? "—" }) }
+            for (name, extract) in backlinkMetrics { backlinkRows.append(JournalRow(label: name) { run in run.backlinks.map(extract) ?? "—" }) }
         }
-        return rows
+        var sections: [JournalSection] = []
+        if !technicalRows.isEmpty { sections.append(JournalSection(title: "Technical crawl", subtitle: "Issues detected by the SEO crawl.", rows: technicalRows)) }
+        if !performanceRows.isEmpty { sections.append(JournalSection(title: "PageSpeed", subtitle: "Google PageSpeed measurements.", rows: performanceRows)) }
+        if !backlinkRows.isEmpty { sections.append(JournalSection(title: "Backlinks", subtitle: "Link profile changes and risk signals.", rows: backlinkRows)) }
+        // The two console sources intentionally sit last. They have different
+        // scopes, so this prevents duplicated Chrome-derived findings from
+        // looking like separate errors.
+        sections.append(JournalSection(title: "Google Search Console API", subtitle: "URL Inspection and Search Analytics API data.", rows: apiRows))
+        sections.append(JournalSection(title: "Live Chrome Parsing GSC", subtitle: "Property-wide reports read from the signed-in Chrome profile.", rows: liveChromeRows))
+        return sections
     }
 }
 
@@ -438,7 +518,6 @@ struct ContentView: View {
     @State private var tab = 0
     @State private var showSettings = false
     @State private var showScenarios = false
-    @State private var showProjects = false
     @StateObject private var scenarios = ScenarioStore()
     @StateObject private var projectJournal = ProjectJournalStore.shared
     var body: some View {
@@ -451,12 +530,13 @@ struct ContentView: View {
                 URLsView(model: model).tabItem { Label("URLs", systemImage: "list.bullet.rectangle") }.tag(2)
                 BacklinksView(model: model).tabItem { Label("Backlinks", systemImage: "link") }.tag(3)
                 AuditView(model: model).tabItem { Label("Audit", systemImage: "checklist") }.tag(4)
+                ProjectJournalView(model: model, journal: projectJournal, embedded: true)
+                    .tabItem { Label("Projects", systemImage: "folder.badge.gearshape") }.tag(5)
             }.padding(.horizontal, 12).padding(.top, 8)
             statusBar
         }
         .sheet(isPresented: $showSettings) { SettingsView(settings: $model.settings, localVision: $model.localVision) }
         .sheet(isPresented: $showScenarios) { ScenariosView(model: model, store: scenarios) }
-        .sheet(isPresented: $showProjects) { ProjectJournalView(model: model, journal: projectJournal) }
         .task {
             model.licenseManager = licence
             if let pendingCommand = AutomationBridge.consumePendingCommand() {
@@ -492,7 +572,11 @@ struct ContentView: View {
         }
         .toolbar {
             ToolbarItem(placement: .navigation) {
-                BrandLogo(width: 290, height: 46)
+                HStack(spacing: 12) {
+                    WebdeloStudioLogo()
+                    Divider().frame(height: 30)
+                    BrandLogo(width: 220, height: 42)
+                }
             }
         }
     }
@@ -512,7 +596,7 @@ struct ContentView: View {
                 Button { model.stop() } label: { Label("Stop", systemImage: "stop.fill") }.disabled(model.state != .crawling && model.state != .paused)
                 Button { model.clear() } label: { Label("Clear", systemImage: "trash") }
                 Button { showScenarios = true } label: { Label("Scenarios", systemImage: "rectangle.3.group") }
-                Button { showProjects = true } label: { Label("Projects", systemImage: "folder.badge.gearshape") }
+                Button { tab = 5 } label: { Label("Projects", systemImage: "folder.badge.gearshape") }
                 Menu { ForEach(ExportScope.allCases) { scope in Button(scope.rawValue) { model.export(scope) } } } label: { Label("Export", systemImage: "square.and.arrow.up") }
                 Button { showSettings = true } label: { Image(systemName: "gearshape") }.help("Crawl settings")
             }

@@ -331,7 +331,7 @@ struct Issue: Identifiable, Hashable, Sendable { let id = UUID(); let name: Stri
     var count: Int { reportedCount ?? max(urlIDs.count, externalURLs.count) }
 }
 
-struct OverviewItem: Identifiable, Hashable, Sendable { let id = UUID(); let name: String; let urlIDs: Set<UUID>; var denominator: Int; var children: [OverviewItem] = []; var displayCount: Int? = nil; var imageItems: [OverviewImageItem] = []
+struct OverviewItem: Identifiable, Hashable, Sendable { let id = UUID(); let name: String; let urlIDs: Set<UUID>; var denominator: Int; var children: [OverviewItem] = []; var displayCount: Int? = nil; var valueText: String? = nil; var imageItems: [OverviewImageItem] = []
     var count: Int { displayCount ?? (imageItems.isEmpty ? urlIDs.count : imageItems.count) }
     var outlineChildren: [OverviewItem]? { children.isEmpty ? nil : children }
 }

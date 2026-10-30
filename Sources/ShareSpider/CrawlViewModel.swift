@@ -92,16 +92,18 @@ final class CrawlViewModel: ObservableObject {
     }
     @Published private(set) var gscSiteReport: GSCSiteReport?
     @Published private(set) var gscCoreWebVitalsReport: GSCCoreWebVitalsReport?
+    @Published private(set) var gscPropertyReports: GSCChromePropertyReports?
     @Published private(set) var gscChromeLinkSyncRunning = false
     @Published private(set) var gscChromePageIndexingSyncRunning = false
     @Published private(set) var gscChromeCoreWebVitalsSyncRunning = false
+    @Published private(set) var gscChromePropertyReportsSyncRunning = false
     /// Progress for Chrome-based GSC reports. This is intentionally separate
     /// from the crawl and URL Inspection counters: Page Indexing and Links
     /// are site-wide reports, not a row-by-row crawl operation.
     @Published private(set) var gscChromeProgress = 0
     @Published private(set) var gscChromeTotal = 3
     @Published private(set) var gscChromeStage = ""
-    var gscChromeSyncRunning: Bool { gscChromeLinkSyncRunning || gscChromePageIndexingSyncRunning || gscChromeCoreWebVitalsSyncRunning }
+    var gscChromeSyncRunning: Bool { gscChromeLinkSyncRunning || gscChromePageIndexingSyncRunning || gscChromeCoreWebVitalsSyncRunning || gscChromePropertyReportsSyncRunning }
     @Published var approvedVisualIssueIDs: Set<UUID> = []
     @Published private(set) var batchProgress: BatchScenarioProgress?
     @Published private(set) var batchRunning = false
@@ -269,6 +271,7 @@ final class CrawlViewModel: ObservableObject {
         loadBacklinkImportsForCurrentTarget()
         gscSiteReport = GSCSiteReportImport.load(target: startText)
         gscCoreWebVitalsReport = GSCCoreWebVitalsImport.load(target: startText)
+        gscPropertyReports = GSCChromePropertyReports.load(target: startText)
         cancelPostCrawlChecksForNewCrawl()
         resetCrawlResults(); queued = urls.count; startedAt = Date(); state = .crawling
         // The crawl has a durable home before the first request.  This keeps a
@@ -631,9 +634,10 @@ final class CrawlViewModel: ObservableObject {
             let snapshot = self.records
             let siteReport = self.gscSiteReport
             let vitals = self.gscCoreWebVitalsReport
+            let propertyReports = self.gscPropertyReports
             let backlinks = self.backlinkReport
             let summaries = await Task.detached(priority: .utility) {
-                (IssueBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals), OverviewBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals) + BacklinkOverviewBuilder.make(snapshot, report: backlinks))
+                (IssueBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals), OverviewBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals, gscPropertyReports: propertyReports) + BacklinkOverviewBuilder.make(snapshot, report: backlinks))
             }.value
             guard !Task.isCancelled else { return }
             self.issues = summaries.0
@@ -645,7 +649,7 @@ final class CrawlViewModel: ObservableObject {
     private func refreshSummariesNow() {
         pendingSummaryRefresh?.cancel(); pendingSummaryRefresh = nil
         issues = IssueBuilder.make(records, gscSiteReport: gscSiteReport, gscCoreWebVitalsReport: gscCoreWebVitalsReport)
-        overview = OverviewBuilder.make(records, gscSiteReport: gscSiteReport, gscCoreWebVitalsReport: gscCoreWebVitalsReport) + BacklinkOverviewBuilder.make(records, report: backlinkReport)
+        overview = OverviewBuilder.make(records, gscSiteReport: gscSiteReport, gscCoreWebVitalsReport: gscCoreWebVitalsReport, gscPropertyReports: gscPropertyReports) + BacklinkOverviewBuilder.make(records, report: backlinkReport)
     }
 
     /// Issue building scans the complete result set and can be expensive on
@@ -661,8 +665,9 @@ final class CrawlViewModel: ObservableObject {
             let started = Date()
             let siteReport = self?.gscSiteReport
             let coreWebVitalsReport = self?.gscCoreWebVitalsReport
+            let propertyReports = self?.gscPropertyReports
             let summaries = await Task.detached(priority: .utility) {
-                (IssueBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: coreWebVitalsReport), OverviewBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: coreWebVitalsReport))
+                (IssueBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: coreWebVitalsReport), OverviewBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: coreWebVitalsReport, gscPropertyReports: propertyReports))
             }.value
             guard let self,
                   self.state == .finished,
@@ -672,7 +677,7 @@ final class CrawlViewModel: ObservableObject {
             // still running. Use the latest records here so GSC counters are
             // not overwritten with the old all-zero snapshot.
             let latestRecords = self.records
-            self.overview = OverviewBuilder.make(latestRecords, gscSiteReport: self.gscSiteReport, gscCoreWebVitalsReport: self.gscCoreWebVitalsReport) + BacklinkOverviewBuilder.make(latestRecords, report: self.backlinkReport)
+            self.overview = OverviewBuilder.make(latestRecords, gscSiteReport: self.gscSiteReport, gscCoreWebVitalsReport: self.gscCoreWebVitalsReport, gscPropertyReports: self.gscPropertyReports) + BacklinkOverviewBuilder.make(latestRecords, report: self.backlinkReport)
             ProjectJournalStore.shared.updateIssueCounters(startURL: startURL, issues: summaries.0)
             AutomationBridge.logPerformance(site: startURL, stage: "final-issue-aggregation", duration: Date().timeIntervalSince(started), urlCount: snapshot.count)
         }
@@ -1168,7 +1173,9 @@ final class CrawlViewModel: ObservableObject {
             guard let self else { return }
             self.gscChromePageIndexingSyncRunning = false
             switch result {
-            case .success(let csv): self.applyGSCSiteReportCSV(csv)
+            case .success(let csv):
+                self.applyGSCSiteReportCSV(csv)
+                self.syncGSCPropertyReportsThroughChrome()
             case .failure(let error):
                 // Deliberately retain gscSiteReport and its journal snapshot.
                 let message = error.localizedDescription
@@ -1177,6 +1184,29 @@ final class CrawlViewModel: ObservableObject {
                 } else {
                     self.searchConsoleMessage = "Chrome Page Indexing sync is waiting: \(message)"
                 }
+            }
+        }
+    }
+    /// Reads the additional property-wide reports in the same Chrome session.
+    /// It deliberately never starts another Chrome instance or touches URL data.
+    private func syncGSCPropertyReportsThroughChrome() {
+        guard !gscChromePropertyReportsSyncRunning, !isGSCBlocked(for: startText) else { return }
+        gscChromePropertyReportsSyncRunning = true
+        gscChromeProgress = 0; gscChromeTotal = 4
+        ChromeGSCPropertyReportsSync.shared.start(target: startText, progress: { [weak self] message, completed, total in
+            self?.gscChromeProgress = completed; self?.gscChromeTotal = total
+            self?.gscChromeStage = "Google Search Console · property reports: \(message)"
+        }) { [weak self] result in
+            guard let self else { return }; self.gscChromePropertyReportsSyncRunning = false
+            switch result {
+            case .success(let report):
+                self.gscPropertyReports = report
+                ProjectJournalStore.shared.updateGSCPropertyReports(startURL: self.startText, report: report)
+                self.refreshSummariesNow()
+                self.searchConsoleMessage = "Imported Google Search Console Crawl stats and performance reports."
+            case .failure(let error):
+                if self.isGSCPropertyAccessDenied(error) { self.blockGSCForCurrentTarget(reason: error.localizedDescription) }
+                else { self.searchConsoleMessage = "Chrome property reports unavailable: \(error.localizedDescription)" }
             }
         }
     }
@@ -1918,7 +1948,7 @@ enum IssueBuilder {
 }
 
 enum OverviewBuilder {
-    static func make(_ records: [CrawlRecord], gscSiteReport: GSCSiteReport? = nil, gscCoreWebVitalsReport: GSCCoreWebVitalsReport? = nil) -> [OverviewItem] {
+    static func make(_ records: [CrawlRecord], gscSiteReport: GSCSiteReport? = nil, gscCoreWebVitalsReport: GSCCoreWebVitalsReport? = nil, gscPropertyReports: GSCChromePropertyReports? = nil) -> [OverviewItem] {
         let html = records.filter(\.isSEOPage)
         let wordPressPages = html.filter { $0.cmsName == "WordPress" }
         // Page-content recommendations only apply to indexable documents. A
@@ -2004,6 +2034,15 @@ enum OverviewBuilder {
                 return OverviewItem(name: group, urlIDs: Set(rows.flatMap(\.urlIDs)), denominator: max(1, core.total), children: rows, displayCount: metrics.reduce(0) { $0 + $1.count })
             }
             result.append(OverviewItem(name: "Google Search Console · Mobile Core Web Vitals", urlIDs: Set(groups.flatMap(\.urlIDs)), denominator: max(1, core.total), children: groups, displayCount: core.total))
+        }
+        if let report = gscPropertyReports, !report.metrics.isEmpty {
+            let groups = Dictionary(grouping: report.metrics, by: \.group).keys.sorted().map { group in
+                let rows = report.metrics.filter { $0.group == group }.map { metric in
+                    OverviewItem(name: metric.label, urlIDs: [], denominator: 0, valueText: metric.value)
+                }
+                return OverviewItem(name: group, urlIDs: [], denominator: 0, children: rows)
+            }
+            result.append(OverviewItem(name: "Google Search Console · Chrome property reports", urlIDs: [], denominator: 0, children: groups))
         }
         let metricPages = html.filter { $0.pageWeight > 0 }
         if !metricPages.isEmpty {

@@ -22,6 +22,7 @@ struct JournalSearchConsoleSummary: Codable, Hashable {
     var traffic: JournalSearchConsoleTrafficSummary? = nil
     var siteReport: GSCSiteReport? = nil
     var coreWebVitalsReport: GSCCoreWebVitalsReport? = nil
+    var propertyReports: GSCChromePropertyReports? = nil
     /// Set when the API could not inspect any page. Without it an unavailable
     /// property was indistinguishable from a valid inspection with zero issues.
     var unavailableReason: String? = nil
@@ -293,6 +294,13 @@ final class ProjectJournalStore: ObservableObject {
         objectWillChange.send()
         if projects[projectIndex].runs[runIndex].searchConsole == nil { projects[projectIndex].runs[runIndex].searchConsole = JournalSearchConsoleSummary() }
         projects[projectIndex].runs[runIndex].searchConsole?.coreWebVitalsReport = report
+        save()
+    }
+    func updateGSCPropertyReports(startURL: String, report: GSCChromePropertyReports) {
+        guard let projectIndex = index(for: startURL), let runIndex = projects[projectIndex].runs.indices.last else { return }
+        objectWillChange.send()
+        if projects[projectIndex].runs[runIndex].searchConsole == nil { projects[projectIndex].runs[runIndex].searchConsole = JournalSearchConsoleSummary() }
+        projects[projectIndex].runs[runIndex].searchConsole?.propertyReports = report
         save()
     }
     func updateBacklinks(startURL: String, report: BacklinkReport, enrichedURLs: Int, totalURLs: Int) {

@@ -214,6 +214,7 @@ struct ProjectJournalView: View {
                 Spacer()
                 if embedded { Text("Select a project to review its history and findings.").font(.caption).foregroundStyle(.secondary) }
             }
+            GeometryReader { proxy in
             HStack(alignment: .top, spacing: 14) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Projects").font(.headline)
@@ -247,6 +248,7 @@ struct ProjectJournalView: View {
                     .disabled(importText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     if !importStatus.isEmpty { Text(importStatus).font(.caption).foregroundStyle(.secondary) }
                 }
+                .frame(width: max(260, proxy.size.width * 0.30), alignment: .leading)
                 Divider()
                 ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -288,6 +290,8 @@ struct ProjectJournalView: View {
                     } else { ContentUnavailableView("Select or add a project", systemImage: "folder") }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 8)
                 }
+                .frame(width: max(320, proxy.size.width * 0.70 - 22), alignment: .leading)
+            }
             }
         }
     }
@@ -487,6 +491,13 @@ struct ProjectJournalView: View {
                 return summary.traffic.map(extract) ?? "—"
             })
         }
+        let propertyMetrics = Array(Set(runs.flatMap { $0.searchConsole?.propertyReports?.metrics ?? [] }))
+            .sorted { ($0.group, $0.label) < ($1.group, $1.label) }
+        let propertyRows = propertyMetrics.map { metric in
+            JournalRow(label: "\(metric.group) · \(metric.label)") { run in
+                run.searchConsole?.propertyReports?.metrics.first { $0.group == metric.group && $0.label == metric.label }?.value ?? "—"
+            }
+        }
         var backlinkRows: [JournalRow] = []
         if runs.contains(where: { $0.backlinks != nil }) {
             let backlinkMetrics: [(String, (JournalBacklinkSummary) -> String)] = [
@@ -508,6 +519,9 @@ struct ProjectJournalView: View {
         // looking like separate errors.
         sections.append(JournalSection(title: "Google Search Console API", subtitle: "URL Inspection and Search Analytics API data.", rows: apiRows))
         sections.append(JournalSection(title: "Live Chrome Parsing GSC", subtitle: "Property-wide reports read from the signed-in Chrome profile.", rows: liveChromeRows))
+        if !propertyRows.isEmpty {
+            sections.append(JournalSection(title: "Live Chrome Parsing GSC · Crawl & performance", subtitle: "Crawl stats, Performance Insights, Search Analytics and AI search; 28-day scope where Google provides it.", rows: propertyRows))
+        }
         return sections
     }
 }
@@ -722,8 +736,8 @@ struct OverviewView: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer()
-                        Text("\(item.count)").monospacedDigit().frame(width: 80, alignment: .trailing)
-                        Text(item.denominator == 0 ? "0%" : String(format: "%.2f%%", Double(item.count) / Double(item.denominator) * 100)).monospacedDigit().frame(width: 100, alignment: .trailing)
+                        Text(item.valueText ?? "\(item.count)").monospacedDigit().frame(width: 80, alignment: .trailing)
+                        Text(item.valueText == nil ? (item.denominator == 0 ? "0%" : String(format: "%.2f%%", Double(item.count) / Double(item.denominator) * 100)) : "").monospacedDigit().frame(width: 100, alignment: .trailing)
                     }
                     .contentShape(Rectangle())
                     .onTapGesture { model.selectOverview(item) }

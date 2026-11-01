@@ -509,6 +509,17 @@ struct ProjectJournalView: View {
                 ("Backlinks · enriched URLs", { "\($0.enrichedURLs) / \($0.totalURLs)" })
             ]
             for (name, extract) in backlinkMetrics { backlinkRows.append(JournalRow(label: name) { run in run.backlinks.map(extract) ?? "—" }) }
+            let providerMetrics: [(String, (JournalBacklinkSummary) -> Int?)] = [
+                ("Google Search Console", { $0.googleSearchConsoleLinks }),
+                ("Ubersuggest", { $0.ubersuggestLinks }),
+                ("Ahrefs", { $0.ahrefsLinks }),
+                ("DataForSEO", { $0.dataForSEOLinks })
+            ]
+            for (name, extract) in providerMetrics {
+                backlinkRows.append(JournalRow(label: "Backlinks · \(name) links") { run in
+                    run.backlinks.flatMap(extract).map(String.init) ?? "—"
+                })
+            }
             let hasDetails = runs.contains { ($0.backlinks?.detailedLinks ?? 0) > 0 }
             if hasDetails {
                 let detailMetrics: [(String, (JournalBacklinkSummary) -> Int)] = [

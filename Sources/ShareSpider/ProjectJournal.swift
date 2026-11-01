@@ -48,6 +48,12 @@ struct JournalBacklinkSummary: Codable, Hashable {
     var apiRequests = 0
     var fetchedAt = Date()
     var error = ""
+    /// Provider totals are intentionally optional: a dash means that provider
+    /// was not queried for this run, while zero is an actual provider result.
+    var googleSearchConsoleLinks: Int? = nil
+    var ubersuggestLinks: Int? = nil
+    var ahrefsLinks: Int? = nil
+    var dataForSEOLinks: Int? = nil
     /// Detailed link-level counters are populated only when the DataForSEO
     /// backlink profile has been downloaded and classified for this run.
     var detailedLinks = 0
@@ -322,7 +328,23 @@ final class ProjectJournalStore: ObservableObject {
         guard let projectIndex = index(for: startURL), let runIndex = projects[projectIndex].runs.indices.last else { return }
         objectWillChange.send()
         let profile = report.domain
-        projects[projectIndex].runs[runIndex].backlinks = JournalBacklinkSummary(domainRank: profile.rank, backlinks: profile.backlinks, referringDomains: profile.referringDomains, brokenBacklinks: profile.brokenBacklinks, spamScore: profile.spamScore, enrichedURLs: enrichedURLs, totalURLs: totalURLs, apiRequests: report.apiRequests, fetchedAt: report.fetchedAt, error: report.error)
+        var summary = projects[projectIndex].runs[runIndex].backlinks ?? JournalBacklinkSummary()
+        summary.domainRank = profile.rank; summary.backlinks = profile.backlinks; summary.referringDomains = profile.referringDomains
+        summary.brokenBacklinks = profile.brokenBacklinks; summary.spamScore = profile.spamScore
+        summary.enrichedURLs = enrichedURLs; summary.totalURLs = totalURLs; summary.apiRequests = report.apiRequests
+        summary.fetchedAt = report.fetchedAt; summary.error = report.error; summary.dataForSEOLinks = profile.backlinks
+        projects[projectIndex].runs[runIndex].backlinks = summary
+        save()
+    }
+    func updateBacklinkProviderCounts(startURL: String, googleSearchConsole: Int? = nil, ubersuggest: Int? = nil, ahrefs: Int? = nil, dataForSEO: Int? = nil) {
+        guard let projectIndex = index(for: startURL), let runIndex = projects[projectIndex].runs.indices.last else { return }
+        objectWillChange.send()
+        var summary = projects[projectIndex].runs[runIndex].backlinks ?? JournalBacklinkSummary()
+        if let googleSearchConsole { summary.googleSearchConsoleLinks = googleSearchConsole }
+        if let ubersuggest { summary.ubersuggestLinks = ubersuggest }
+        if let ahrefs { summary.ahrefsLinks = ahrefs }
+        if let dataForSEO { summary.dataForSEOLinks = dataForSEO }
+        projects[projectIndex].runs[runIndex].backlinks = summary
         save()
     }
     /// Stores the link-level profile separately from the aggregate Domain Rank

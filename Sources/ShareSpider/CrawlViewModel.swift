@@ -942,6 +942,7 @@ final class CrawlViewModel: ObservableObject {
                     self.ahrefsComparisonProgress = 1
                     self.ahrefsComparisonMessage = "Loaded \(result.domains.count) donor domains"
                     self.backlinkMessage = "Loaded \(result.domains.count) Ahrefs referring domains for comparison."
+                    ProjectJournalStore.shared.updateBacklinkProviderCounts(startURL: target, ahrefs: result.linkCount)
                     self.beginDonorProfile(
                         .ahrefs,
                         domains: result.domains,
@@ -983,6 +984,7 @@ final class CrawlViewModel: ObservableObject {
                     self.ubersuggestComparisonProgress = 1
                     self.ubersuggestComparisonMessage = "Loaded \(result.domains.count) donor domains"
                     self.backlinkMessage = "Loaded \(result.domains.count) Ubersuggest referring domains for comparison."
+                    ProjectJournalStore.shared.updateBacklinkProviderCounts(startURL: target, ubersuggest: result.linkCount)
                     self.beginDonorProfile(
                         .ubersuggest,
                         domains: result.domains,
@@ -1266,6 +1268,7 @@ final class CrawlViewModel: ObservableObject {
             gscBacklinkProgress = gscBacklinkTotal
             gscBacklinkStage = "Imported \(imported.donors.count) donor records"
             backlinkMessage = "Imported \(imported.donors.count) Google Search Console donor records. DataForSEO remains the active/lost source."
+            ProjectJournalStore.shared.updateBacklinkProviderCounts(startURL: startText, googleSearchConsole: imported.donors.reduce(0) { $0 + max(1, $1.links) })
             beginDonorProfile(
                 .searchConsole,
                 domains: imported.donors.map(\.sourceDomain),

@@ -48,6 +48,21 @@ struct JournalBacklinkSummary: Codable, Hashable {
     var apiRequests = 0
     var fetchedAt = Date()
     var error = ""
+    /// Detailed link-level counters are populated only when the DataForSEO
+    /// backlink profile has been downloaded and classified for this run.
+    var detailedLinks = 0
+    var internalPageLinks = 0
+    var homepageLinks = 0
+    var profileLinks = 0
+    var forumLinks = 0
+    var articleLinks = 0
+    var unknownLinks = 0
+    var hreflangLinks = 0
+    var spamLinks = 0
+    var qualityLinks = 0
+    var activeLinks = 0
+    var brokenLinks = 0
+    var lostLinks = 0
 }
 
 struct ProjectRunChange: Hashable {
@@ -308,6 +323,43 @@ final class ProjectJournalStore: ObservableObject {
         objectWillChange.send()
         let profile = report.domain
         projects[projectIndex].runs[runIndex].backlinks = JournalBacklinkSummary(domainRank: profile.rank, backlinks: profile.backlinks, referringDomains: profile.referringDomains, brokenBacklinks: profile.brokenBacklinks, spamScore: profile.spamScore, enrichedURLs: enrichedURLs, totalURLs: totalURLs, apiRequests: report.apiRequests, fetchedAt: report.fetchedAt, error: report.error)
+        save()
+    }
+    /// Stores the link-level profile separately from the aggregate Domain Rank
+    /// response. Ahrefs/GSC donor tables do not expose these fields, so they
+    /// are deliberately not guessed when a DataForSEO detail export is absent.
+    func updateBacklinkDetails(startURL: String, sources: [BacklinkSourceDetail]) {
+        guard let projectIndex = index(for: startURL), let runIndex = projects[projectIndex].runs.indices.last else { return }
+        let normalizedTarget = startURL.contains("://") ? startURL : "https://\(startURL)"
+        let targetHost = URL(string: normalizedTarget)?.host?.lowercased() ?? ""
+        func isHomepageTarget(_ value: String) -> Bool {
+            guard let url = URL(string: value) else { return false }
+            return url.host?.lowercased() == targetHost && (url.path.isEmpty || url.path == "/")
+        }
+        func isInternalPageTarget(_ value: String) -> Bool {
+            guard let url = URL(string: value) else { return false }
+            return url.host?.lowercased() == targetHost && !isHomepageTarget(value)
+        }
+        let types = sources.map { BacklinkClassifier.donorType(for: $0) }
+        objectWillChange.send()
+        if projects[projectIndex].runs[runIndex].backlinks == nil { projects[projectIndex].runs[runIndex].backlinks = JournalBacklinkSummary() }
+        var summary = projects[projectIndex].runs[runIndex].backlinks!
+        summary.detailedLinks = sources.count
+        summary.internalPageLinks = sources.filter { isInternalPageTarget($0.targetURL) }.count
+        summary.homepageLinks = sources.filter { isHomepageTarget($0.targetURL) }.count
+        summary.profileLinks = types.filter { $0 == .profile }.count
+        summary.forumLinks = types.filter { $0 == .crowd }.count
+        summary.articleLinks = types.filter { $0 == .article }.count
+        summary.unknownLinks = types.filter { $0 == .unknown }.count
+        summary.hreflangLinks = types.filter { $0 == .internationalNetwork }.count
+        summary.spamLinks = types.filter { $0 == .spam }.count
+        summary.activeLinks = sources.filter { !$0.isLost && !$0.broken }.count
+        summary.brokenLinks = sources.filter(\.broken).count
+        summary.lostLinks = sources.filter(\.isLost).count
+        summary.qualityLinks = sources.enumerated().filter { index, source in
+            types[index] != .spam && !source.isLost && !source.broken
+        }.count
+        projects[projectIndex].runs[runIndex].backlinks = summary
         save()
     }
     /// Keeps client reports focused: only a material (20%+) movement compared

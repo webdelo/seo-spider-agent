@@ -1070,6 +1070,7 @@ final class CrawlViewModel: ObservableObject {
                         : "Loaded \(active) active and \(lost) lost donor links with historical trend."
                     self?.backlinkMessage = message
                     self?.dataForSEOProfileMessage = message
+                    if let self { ProjectJournalStore.shared.updateBacklinkDetails(startURL: target, sources: classified) }
                     self?.backlinkDetailTask = nil
                 }
             } catch is CancellationError {

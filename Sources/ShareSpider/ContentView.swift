@@ -509,6 +509,29 @@ struct ProjectJournalView: View {
                 ("Backlinks · enriched URLs", { "\($0.enrichedURLs) / \($0.totalURLs)" })
             ]
             for (name, extract) in backlinkMetrics { backlinkRows.append(JournalRow(label: name) { run in run.backlinks.map(extract) ?? "—" }) }
+            let hasDetails = runs.contains { ($0.backlinks?.detailedLinks ?? 0) > 0 }
+            if hasDetails {
+                let detailMetrics: [(String, (JournalBacklinkSummary) -> Int)] = [
+                    ("Links to internal pages", { $0.internalPageLinks }),
+                    ("Links to homepage", { $0.homepageLinks }),
+                    ("Profiles", { $0.profileLinks }),
+                    ("Forums / crowd", { $0.forumLinks }),
+                    ("Articles", { $0.articleLinks }),
+                    ("Not classified", { $0.unknownLinks }),
+                    ("Hreflang links from related sites", { $0.hreflangLinks }),
+                    ("Spam", { $0.spamLinks }),
+                    ("Quality", { $0.qualityLinks }),
+                    ("Active", { $0.activeLinks }),
+                    ("Broken", { $0.brokenLinks }),
+                    ("Lost", { $0.lostLinks })
+                ]
+                for (name, extract) in detailMetrics {
+                    backlinkRows.append(JournalRow(label: "Backlinks · \(name)") { run in
+                        guard let summary = run.backlinks, summary.detailedLinks > 0 else { return "—" }
+                        return String(extract(summary))
+                    })
+                }
+            }
         }
         var sections: [JournalSection] = []
         if !technicalRows.isEmpty { sections.append(JournalSection(title: "Technical crawl", subtitle: "Issues detected by the SEO crawl.", rows: technicalRows)) }

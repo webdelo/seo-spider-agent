@@ -85,16 +85,34 @@ struct JournalAIAudit: Codable, Hashable {
     var analyses: [AICodexAnalyst.CustomAnalysis] = []
 }
 
+/// Local page-structure measurements used to estimate how efficiently a site
+/// can be consumed by AI search systems and LLM crawlers. They are not Google
+/// Search Console metrics and stay separate from the Chrome-derived GSC data.
+struct JournalAISearchMetrics: Codable, Hashable {
+    var assessedPages = 0
+    var aiFriendlyPages = 0
+    var heavyPages = 0
+    var veryHeavyPages = 0
+    var largeHTMLPages = 0
+    var largeDOMPages = 0
+    var lowContentRatioPages = 0
+    var largeInlineDataPages = 0
+    var medianHTMLKB = 0
+    var medianTokens = 0
+    var medianDOMNodes = 0
+}
+
 struct ProjectRun: Identifiable, Codable, Hashable {
     var id = UUID(); var date = Date(); var urlCount = 0; var errors: [String: Int] = [:]
     var pageSpeed: [JournalPageSpeedMetric] = []
     var searchConsole: JournalSearchConsoleSummary? = nil
     var backlinks: JournalBacklinkSummary? = nil
     var aiAudit: JournalAIAudit? = nil
-    init(id: UUID = UUID(), date: Date = Date(), urlCount: Int = 0, errors: [String: Int] = [:], pageSpeed: [JournalPageSpeedMetric] = [], searchConsole: JournalSearchConsoleSummary? = nil, backlinks: JournalBacklinkSummary? = nil, aiAudit: JournalAIAudit? = nil) {
-        self.id = id; self.date = date; self.urlCount = urlCount; self.errors = errors; self.pageSpeed = pageSpeed; self.searchConsole = searchConsole; self.backlinks = backlinks; self.aiAudit = aiAudit
+    var aiSearch: JournalAISearchMetrics? = nil
+    init(id: UUID = UUID(), date: Date = Date(), urlCount: Int = 0, errors: [String: Int] = [:], pageSpeed: [JournalPageSpeedMetric] = [], searchConsole: JournalSearchConsoleSummary? = nil, backlinks: JournalBacklinkSummary? = nil, aiAudit: JournalAIAudit? = nil, aiSearch: JournalAISearchMetrics? = nil) {
+        self.id = id; self.date = date; self.urlCount = urlCount; self.errors = errors; self.pageSpeed = pageSpeed; self.searchConsole = searchConsole; self.backlinks = backlinks; self.aiAudit = aiAudit; self.aiSearch = aiSearch
     }
-    enum CodingKeys: String, CodingKey { case id, date, urlCount, errors, pageSpeed, searchConsole, backlinks, aiAudit }
+    enum CodingKeys: String, CodingKey { case id, date, urlCount, errors, pageSpeed, searchConsole, backlinks, aiAudit, aiSearch }
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
@@ -105,6 +123,7 @@ struct ProjectRun: Identifiable, Codable, Hashable {
         searchConsole = try container.decodeIfPresent(JournalSearchConsoleSummary.self, forKey: .searchConsole)
         backlinks = try container.decodeIfPresent(JournalBacklinkSummary.self, forKey: .backlinks)
         aiAudit = try container.decodeIfPresent(JournalAIAudit.self, forKey: .aiAudit)
+        aiSearch = try container.decodeIfPresent(JournalAISearchMetrics.self, forKey: .aiSearch)
     }
 }
 
@@ -211,10 +230,29 @@ final class ProjectJournalStore: ObservableObject {
         guard let index = projects.firstIndex(where: { $0.id == projectID }) else { return }
         var counters: [String: Int] = [:]
         for issue in issues where issue.count > 0 { counters[issue.name] = issue.count }
-        projects[index].runs.append(ProjectRun(urlCount: records.count, errors: counters))
+        projects[index].runs.append(ProjectRun(urlCount: records.count, errors: counters, aiSearch: aiSearchMetrics(records)))
         // A journal is a trend log, not raw-crawl storage. Keep it compact.
         if projects[index].runs.count > 200 { projects[index].runs.removeFirst(projects[index].runs.count - 200) }
         save()
+    }
+    private func aiSearchMetrics(_ records: [CrawlRecord]) -> JournalAISearchMetrics? {
+        let pages = records.filter { $0.isSEOPage && $0.aiParsability != "Not assessed" }
+        guard !pages.isEmpty else { return nil }
+        let c = PageMetricsAnalyzer.configuration
+        let median = PageMetricsAnalyzer.median
+        return JournalAISearchMetrics(
+            assessedPages: pages.count,
+            aiFriendlyPages: pages.filter { $0.aiParsability == "AI Friendly" }.count,
+            heavyPages: pages.filter { $0.aiParsability == "Heavy for AI Parsing" }.count,
+            veryHeavyPages: pages.filter { $0.aiParsability == "Very Heavy for AI Parsing" }.count,
+            largeHTMLPages: pages.filter { $0.htmlSize >= c.aiHTMLWarning }.count,
+            largeDOMPages: pages.filter { $0.domNodeCount >= c.domNodeWarning }.count,
+            lowContentRatioPages: pages.filter { $0.htmlSize >= c.aiHTMLWarning && $0.contentToHTMLRatio > 0 && $0.contentToHTMLRatio < c.contentRatioWarning }.count,
+            largeInlineDataPages: pages.filter { $0.inlineJavaScriptSize + $0.inlineCSSSize + $0.embeddedJSONSize >= c.inlineDataWarning }.count,
+            medianHTMLKB: median(pages.map(\.htmlSize)) / 1_024,
+            medianTokens: median(pages.map(\.estimatedHTMLTokens)),
+            medianDOMNodes: median(pages.map(\.domNodeCount))
+        )
     }
     /// The crawl can start its asynchronous Google and PageSpeed checks before
     /// the final issue aggregation has completed.  Replace the provisional

@@ -556,6 +556,25 @@ struct ProjectJournalView: View {
         if !propertyRows.isEmpty {
             sections.append(JournalSection(title: "Live Chrome Parsing GSC · Crawl & performance", subtitle: "Crawl stats, Performance Insights, Search Analytics and AI search; 28-day scope where Google provides it.", rows: propertyRows))
         }
+        if runs.contains(where: { $0.aiSearch != nil }) {
+            let aiMetrics: [(String, (JournalAISearchMetrics) -> Int)] = [
+                ("Pages assessed", { $0.assessedPages }),
+                ("AI friendly", { $0.aiFriendlyPages }),
+                ("Heavy for AI parsing", { $0.heavyPages }),
+                ("Very heavy for AI parsing", { $0.veryHeavyPages }),
+                ("Large HTML / code", { $0.largeHTMLPages }),
+                ("Large DOM", { $0.largeDOMPages }),
+                ("Low content / HTML ratio", { $0.lowContentRatioPages }),
+                ("Large inline JS, CSS or JSON", { $0.largeInlineDataPages }),
+                ("Median HTML (KB)", { $0.medianHTMLKB }),
+                ("Median HTML tokens", { $0.medianTokens }),
+                ("Median DOM nodes", { $0.medianDOMNodes })
+            ]
+            let aiRows = aiMetrics.map { name, extract in
+                JournalRow(label: name) { run in run.aiSearch.map { String(extract($0)) } ?? "—" }
+            }
+            sections.append(JournalSection(title: "AI Search readiness", subtitle: "Local crawl measurements for AI and LLM parsing; not a GSC metric.", rows: aiRows))
+        }
         return sections
     }
 }

@@ -637,7 +637,7 @@ final class CrawlViewModel: ObservableObject {
             let propertyReports = self.gscPropertyReports
             let backlinks = self.backlinkReport
             let summaries = await Task.detached(priority: .utility) {
-                (IssueBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals), OverviewBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals, gscPropertyReports: propertyReports) + BacklinkOverviewBuilder.make(snapshot, report: backlinks))
+                (IssueBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals), OverviewBuilder.appendingBacklinks(to: OverviewBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals, gscPropertyReports: propertyReports), records: snapshot, report: backlinks))
             }.value
             guard !Task.isCancelled else { return }
             self.issues = summaries.0
@@ -649,7 +649,7 @@ final class CrawlViewModel: ObservableObject {
     private func refreshSummariesNow() {
         pendingSummaryRefresh?.cancel(); pendingSummaryRefresh = nil
         issues = IssueBuilder.make(records, gscSiteReport: gscSiteReport, gscCoreWebVitalsReport: gscCoreWebVitalsReport)
-        overview = OverviewBuilder.make(records, gscSiteReport: gscSiteReport, gscCoreWebVitalsReport: gscCoreWebVitalsReport, gscPropertyReports: gscPropertyReports) + BacklinkOverviewBuilder.make(records, report: backlinkReport)
+        overview = OverviewBuilder.appendingBacklinks(to: OverviewBuilder.make(records, gscSiteReport: gscSiteReport, gscCoreWebVitalsReport: gscCoreWebVitalsReport, gscPropertyReports: gscPropertyReports), records: records, report: backlinkReport)
     }
 
     /// Issue building scans the complete result set and can be expensive on
@@ -677,7 +677,7 @@ final class CrawlViewModel: ObservableObject {
             // still running. Use the latest records here so GSC counters are
             // not overwritten with the old all-zero snapshot.
             let latestRecords = self.records
-            self.overview = OverviewBuilder.make(latestRecords, gscSiteReport: self.gscSiteReport, gscCoreWebVitalsReport: self.gscCoreWebVitalsReport, gscPropertyReports: self.gscPropertyReports) + BacklinkOverviewBuilder.make(latestRecords, report: self.backlinkReport)
+            self.overview = OverviewBuilder.appendingBacklinks(to: OverviewBuilder.make(latestRecords, gscSiteReport: self.gscSiteReport, gscCoreWebVitalsReport: self.gscCoreWebVitalsReport, gscPropertyReports: self.gscPropertyReports), records: latestRecords, report: self.backlinkReport)
             ProjectJournalStore.shared.updateIssueCounters(startURL: startURL, issues: summaries.0)
             AutomationBridge.logPerformance(site: startURL, stage: "final-issue-aggregation", duration: Date().timeIntervalSince(started), urlCount: snapshot.count)
         }
@@ -1952,6 +1952,11 @@ enum IssueBuilder {
 }
 
 enum OverviewBuilder {
+    static func appendingBacklinks(to overview: [OverviewItem], records: [CrawlRecord], report: BacklinkReport?) -> [OverviewItem] {
+        let gsc = overview.filter { $0.name == "GSC API" || $0.name == "GSC LIVE" }
+        let regular = overview.filter { $0.name != "GSC API" && $0.name != "GSC LIVE" }
+        return regular + BacklinkOverviewBuilder.make(records, report: report) + gsc
+    }
     static func make(_ records: [CrawlRecord], gscSiteReport: GSCSiteReport? = nil, gscCoreWebVitalsReport: GSCCoreWebVitalsReport? = nil, gscPropertyReports: GSCChromePropertyReports? = nil) -> [OverviewItem] {
         let html = records.filter(\.isSEOPage)
         let wordPressPages = html.filter { $0.cmsName == "WordPress" }
@@ -1991,6 +1996,15 @@ enum OverviewBuilder {
         let statusRows: ([CrawlRecord], String) -> [OverviewItem] = { source, prefix in
             [row("\(prefix)All", source), row("\(prefix)Blocked by Robots.txt", source, { _ in false }), row("\(prefix)Blocked Resource", source, { _ in false }), row("\(prefix)No Response", source, { !$0.error.isEmpty }), row("\(prefix)Success (2xx)", source, { ($0.statusCode ?? 0) / 100 == 2 && !$0.hasRedirect }), row("\(prefix)Redirection (3xx)", source, { $0.hasRedirect || ($0.statusCode ?? 0) / 100 == 3 }), row("\(prefix)Redirection (JavaScript)", source, { _ in false }), row("\(prefix)Redirection (Meta Refresh)", source, { _ in false }), row("\(prefix)Redirect Chain", source, { $0.redirectChain.count > 2 }), row("\(prefix)Redirect Loop", source, { _ in false }), row("\(prefix)Client Error (4xx)", source, { ($0.statusCode ?? 0) / 100 == 4 }), row("\(prefix)Server Error (5xx)", source, { ($0.statusCode ?? 0) / 100 == 5 })]
         }
+        let gscAPIOverview = section("GSC API", gscInspected, [
+            row("Checked URLs", gscInspected), row("Unavailable / property access", gscEligible, { $0.searchConsoleIndexStatus == "Unavailable" }),
+            row("Indexed", gscInspected, { $0.searchConsoleIndexStatus == "Indexed" }), row("Excluded", gscInspected, { $0.searchConsoleIndexStatus == "Not indexed" }),
+            row("Robots blocked", gscInspected, { $0.searchConsoleRobotsStatus == "Blocked" }), row("Noindex", gscInspected, { $0.searchConsoleNoindexStatus.hasPrefix("noindex") }),
+            row("Mobile issues", gscInspected, { !$0.searchConsoleMobileIssues.isEmpty }), row("Rich result errors", gscInspected, { !$0.searchConsoleRichResultErrors.isEmpty }),
+            row("Top 10 URLs", gscInspected, { $0.searchConsolePerformanceChecked && $0.searchConsoleQueriesTop10 > 0 }), row("URLs with clicks", gscInspected, { $0.searchConsolePerformanceChecked && $0.searchConsoleClicks7d > 0 }),
+            row("URLs without clicks", gscInspected, { $0.searchConsolePerformanceChecked && $0.searchConsoleClicks7d == 0 }), row("Past Top 20", gscInspected, { $0.searchConsolePerformanceChecked && $0.searchConsoleQueryCount > 0 && $0.searchConsoleQueriesTop20 == 0 }),
+            row("No queries", gscInspected, { $0.searchConsolePerformanceChecked && $0.searchConsoleQueryCount == 0 })
+        ])
         var result: [OverviewItem] = [
             section("Summary", records, [row("Internal", internalURLs), row("External", externalURLs)]),
             section("Crawl Data", records, [row("Internal", internalURLs), row("External", externalURLs)]),
@@ -2007,7 +2021,6 @@ enum OverviewBuilder {
             section("Canonicals", canonicalPages, [row("All", canonicalPages), row("Contains Canonical", canonicalPages, { !$0.canonical.isEmpty }), row("Self Referencing", canonicalPages, { !$0.canonical.isEmpty && URLIdentity.isSamePage($0.canonical, $0.url.absoluteString) }), row("Canonicalised", canonicalPages, { !$0.canonical.isEmpty && !URLIdentity.isSamePage($0.canonical, $0.url.absoluteString) }), row("Missing", canonicalPages, { $0.canonical.isEmpty }), row("Multiple", canonicalPages, { $0.canonicalCount > 1 }), row("Multiple Conflicting", canonicalPages, { $0.canonicalCount > 1 }), row("Non-Indexable Canonical", canonicalPages, { _ in false }), row("Canonical Is Relative", canonicalPages, { !$0.canonicalRaw.isEmpty && !$0.canonicalRaw.contains("://") })]),
             section("Pagination", html, [row("All", html), row("Contains Pagination", html, { _ in false }), row("First Page", html, { _ in false }), row("Paginated 2+ Pages", html, { _ in false }), row("Pagination URL Not in Anchor Tag", html, { _ in false }), row("Non-200 Pagination URLs", html, { _ in false }), row("Unlinked Pagination URLs", html, { _ in false }), row("Non-Indexable", html, { _ in false }), row("Multiple Pagination URLs", html, { _ in false }), row("Pagination Loop", html, { _ in false }), row("Sequence Error", html, { _ in false })]),
             section("robots.txt", robotsBlocked, robotsRows),
-            section("Google Search Console · URL inspection", gscInspected, [row("GSC · checked", gscInspected), row("GSC · unavailable / property access", gscEligible, { $0.searchConsoleIndexStatus == "Unavailable" }), row("GSC · indexed", gscInspected, { $0.searchConsoleIndexStatus == "Indexed" }), row("GSC · excluded", gscInspected, { $0.searchConsoleIndexStatus == "Not indexed" }), row("GSC · robots blocked", gscInspected, { $0.searchConsoleRobotsStatus == "Blocked" }), row("GSC · noindex", gscInspected, { $0.searchConsoleNoindexStatus.hasPrefix("noindex") }), row("GSC · mobile issues", gscInspected, { !$0.searchConsoleMobileIssues.isEmpty }), row("GSC · rich result errors", gscInspected, { !$0.searchConsoleRichResultErrors.isEmpty }), row("GSC · Top 10 URLs", gscInspected, { $0.searchConsolePerformanceChecked && $0.searchConsoleQueriesTop10 > 0 }), row("GSC · URLs with clicks", gscInspected, { $0.searchConsolePerformanceChecked && $0.searchConsoleClicks7d > 0 }), row("GSC · URLs without clicks", gscInspected, { $0.searchConsolePerformanceChecked && $0.searchConsoleClicks7d == 0 }), row("GSC · past Top 20", gscInspected, { $0.searchConsolePerformanceChecked && $0.searchConsoleQueryCount > 0 && $0.searchConsoleQueriesTop20 == 0 }), row("GSC · no queries", gscInspected, { $0.searchConsolePerformanceChecked && $0.searchConsoleQueryCount == 0 })]),
             section("Directives", html, [row("All", html), row("Index", html, { !$0.robots.lowercased().contains("noindex") }), row("Noindex", html, { $0.robots.lowercased().contains("noindex") }), row("Follow", html, { !$0.robots.lowercased().contains("nofollow") }), row("Nofollow", html, { $0.robots.lowercased().contains("nofollow") }), row("None", html, { $0.robots.lowercased().contains("none") }), row("NoArchive", html, { $0.robots.lowercased().contains("noarchive") }), row("NoSnippet", html, { $0.robots.lowercased().contains("nosnippet") }), row("Max-Snippet", html, { $0.robots.lowercased().contains("max-snippet") }), row("Max-Image-Preview", html, { $0.robots.lowercased().contains("max-image-preview") }), row("Max-Video-Preview", html, { $0.robots.lowercased().contains("max-video-preview") }), row("NoODP", html, { $0.robots.lowercased().contains("noodp") }), row("NoYDIR", html, { $0.robots.lowercased().contains("noydir") }), row("NoImageIndex", html, { $0.robots.lowercased().contains("noimageindex") }), row("NoTranslate", html, { $0.robots.lowercased().contains("notranslate") }), row("Unavailable_After", html, { $0.robots.lowercased().contains("unavailable_after") }), row("Refresh", html, { _ in false })]),
             section("Hreflang", html, [row("All", html), row("Contains hreflang", html, { !$0.hreflang.isEmpty }), row("Non-200 hreflang URLs", html, { _ in false }), row("Unlinked hreflang URLs", html, { _ in false }), row("Missing Return Links", html, { _ in false }), row("Inconsistent Language & Region Codes", html, { _ in false }), row("Non-Canonical Return Links", html, { _ in false }), row("Noindex Return Links", html, { _ in false }), row("Incorrect Language & Region Codes", html, { record in record.hreflangCodes.contains { code in code.lowercased() != "x-default" && code.range(of: "^[a-z]{2,3}(-[A-Z]{2}|-[0-9]{3})?$", options: .regularExpression) == nil } }), row("Multiple Entries", html, { Set($0.hreflangCodes.map { $0.lowercased() }).count < $0.hreflangCodes.count }), row("Missing Self Reference", html, { record in !record.hreflangTargets.isEmpty && !record.hreflangTargets.contains { $0.url.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == record.url.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) } }), row("Not Using Canonical", html, { _ in false }), row("Missing X-Default", html, { !$0.hreflangCodes.isEmpty && !$0.hasXDefault }), row("Missing", html, { _ in false }), row("Outside <head>", html, { _ in false })]),
             section("JavaScript", html, [row("All", html), row("Pages with Blocked Resources", html, { _ in false }), row("Contains JavaScript Links", html, { _ in false }), row("Contains JavaScript Content", html, { _ in false }), row("Noindex Only in Original HTML", html, { _ in false }), row("Nofollow Only in Original HTML", html, { _ in false }), row("Canonical Only in Rendered HTML", html, { _ in false }), row("Canonical Mismatch", html, { _ in false }), row("Page Title Only in Rendered HTML", html, { _ in false }), row("Page Title Updated by JavaScript", html, { _ in false }), row("Meta Description Only in Rendered HTML", html, { _ in false })]),
@@ -2020,12 +2033,13 @@ enum OverviewBuilder {
             ,section("Structured Data (JSON-LD)", schemaPages, [row("All pages", schemaPages), row("Pages with JSON-LD", schemaPages, { !$0.schemaTypes.isEmpty }), row("Pages without JSON-LD", schemaPages, { $0.schemaTypes.isEmpty }), row("Organization / Business", schemaPages, { $0.schemaTypes.contains { ["Organization", "LocalBusiness", "Corporation", "ProfessionalService"].contains($0) } }), row("BreadcrumbList", schemaPages, { $0.schemaTypes.contains("BreadcrumbList") }), row("Product", schemaPages, { $0.schemaTypes.contains("Product") }), row("Review", schemaPages, { $0.schemaTypes.contains("Review") || $0.schemaTypes.contains("AggregateRating") }), row("Article / BlogPosting", schemaPages, { $0.schemaTypes.contains("Article") || $0.schemaTypes.contains("BlogPosting") || $0.schemaTypes.contains("NewsArticle") }), row("FAQPage", schemaPages, { $0.schemaTypes.contains("FAQPage") }), row("WebSite", schemaPages, { $0.schemaTypes.contains("WebSite") }), row("WebPage", schemaPages, { $0.schemaTypes.contains("WebPage") }), row("Service", schemaPages, { $0.schemaTypes.contains("Service") }), row("Person", schemaPages, { $0.schemaTypes.contains("Person") }), row("VideoObject", schemaPages, { $0.schemaTypes.contains("VideoObject") }), row("Event", schemaPages, { $0.schemaTypes.contains("Event") }), row("JobPosting", schemaPages, { $0.schemaTypes.contains("JobPosting") })])
             ,section("Schema Intelligence", schemaPages, [row("Primary schema mismatch", schemaPages, { $0.schemaCompatibility == "Mismatch" }), row("Incomplete primary schema", schemaPages, { !$0.primarySchemaType.isEmpty && $0.schemaCompleteness < 0.75 })])
         ]
+        var liveGSCItems: [OverviewItem] = []
         if let site = gscSiteReport {
             let matching: (GSCSiteReport.Metric) -> Set<UUID> = { metric in
                 Set(records.filter { record in metric.examples.contains { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == record.url.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) } }.map(\.id))
             }
             let rows = site.metrics.map { metric in OverviewItem(name: metric.label, urlIDs: matching(metric), denominator: max(1, site.total), displayCount: metric.count) }
-            result.insert(OverviewItem(name: "Google Search Console · Page Indexing", urlIDs: Set(rows.flatMap(\.urlIDs)), denominator: max(1, site.total), children: rows, displayCount: site.total), at: min(13, result.count))
+            liveGSCItems.append(OverviewItem(name: "Page Indexing", urlIDs: Set(rows.flatMap(\.urlIDs)), denominator: max(1, site.total), children: rows, displayCount: site.total))
         }
         if let core = gscCoreWebVitalsReport {
             let matching: (GSCCoreWebVitalsReport.Metric) -> Set<UUID> = { metric in
@@ -2037,7 +2051,7 @@ enum OverviewBuilder {
                 let rows = metrics.map { OverviewItem(name: $0.label, urlIDs: matching($0), denominator: max(1, core.total), displayCount: $0.count) }
                 return OverviewItem(name: group, urlIDs: Set(rows.flatMap(\.urlIDs)), denominator: max(1, core.total), children: rows, displayCount: metrics.reduce(0) { $0 + $1.count })
             }
-            result.append(OverviewItem(name: "Google Search Console · Mobile Core Web Vitals", urlIDs: Set(groups.flatMap(\.urlIDs)), denominator: max(1, core.total), children: groups, displayCount: core.total))
+            liveGSCItems.append(OverviewItem(name: "Mobile Core Web Vitals", urlIDs: Set(groups.flatMap(\.urlIDs)), denominator: max(1, core.total), children: groups, displayCount: core.total))
         }
         if let report = gscPropertyReports, !report.metrics.isEmpty {
             let groups = Dictionary(grouping: report.metrics, by: \.group).keys.sorted().map { group in
@@ -2046,7 +2060,7 @@ enum OverviewBuilder {
                 }
                 return OverviewItem(name: group, urlIDs: [], denominator: 0, children: rows)
             }
-            result.append(OverviewItem(name: "Google Search Console · Chrome property reports", urlIDs: [], denominator: 0, children: groups))
+            liveGSCItems.append(OverviewItem(name: "Crawl & performance", urlIDs: [], denominator: 0, children: groups))
         }
         let metricPages = html.filter { $0.pageWeight > 0 }
         if !metricPages.isEmpty {
@@ -2086,6 +2100,12 @@ enum OverviewBuilder {
                 pageMetric("Median HTML tokens", PageMetricsAnalyzer.median(metricPages.map(\.estimatedHTMLTokens))),
                 pageMetric("Median DOM nodes", PageMetricsAnalyzer.median(metricPages.map(\.domNodeCount)))
             ]))
+        }
+        // GSC API and GSC LIVE use different collection mechanisms. Keep them
+        // together at the bottom so their scopes are clear at a glance.
+        result.append(gscAPIOverview)
+        if !liveGSCItems.isEmpty {
+            result.append(OverviewItem(name: "GSC LIVE", urlIDs: Set(liveGSCItems.flatMap(\.urlIDs)), denominator: 0, children: liveGSCItems))
         }
         return result
     }

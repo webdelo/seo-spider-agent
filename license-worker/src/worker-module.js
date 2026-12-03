@@ -5,7 +5,7 @@ const TOKEN_LIFETIME_SECONDS = 60 * 60 * 24 * 30;
 // expiry.  The database still remains the source of truth: revoked devices and
 // inactive licences cannot be renewed.
 const TOKEN_RENEWAL_GRACE_SECONDS = 60 * 60 * 24 * 90;
-const VERSION = "2026-10-29.1";
+const VERSION = "2026-11-03.6";
 
 export default {
   async fetch(request, env) {
@@ -37,6 +37,14 @@ async function activate(request, env) {
   const codeHash = await activationCodeHash(body.code);
   const claimed = await claimActivation(env, email, device, codeHash, Number(licence.max_devices) || 1);
   if (!claimed) {
+    // A local app reinstall can remove its session file. Let the same already
+    // activated Mac obtain a fresh token with its original one-time code,
+    // without creating another device activation or relaxing revocation.
+    if (await hasExistingActivation(env, email, device.id, codeHash)) {
+      await env.DB.prepare("UPDATE activations SET last_seen_at = CURRENT_TIMESTAMP WHERE device_id = ? AND email = ?").bind(device.id, email).run();
+      await auditEvent(env, email, device.id, "activate", "success", "recovered-existing-activation");
+      return json({ token: await makeToken(env, email, device.id), expiresIn: TOKEN_LIFETIME_SECONDS });
+    }
     await auditEvent(env, email, device.id, "activate", "denied", "invalid-code-or-device-limit");
     return error("Activation code is invalid, expired, already used, or the device limit was reached.", 401);
   }
@@ -44,23 +52,87 @@ async function activate(request, env) {
   return json({ token: await makeToken(env, email, device.id), expiresIn: TOKEN_LIFETIME_SECONDS });
 }
 
-// D1 executes batch statements atomically. A failed device insert rolls back
-// the code claim, so a technical error cannot consume a customer's code.
+// Claim the code in two small D1 operations.  This deliberately avoids D1's
+// batch API: a number of deployed D1 bindings reject a batch that combines an
+// INSERT … SELECT and a dependent UPDATE, returning a generic 500.  If the
+// second operation fails, remove the provisional activation again so the code
+// remains usable.
 async function claimActivation(env, email, device, codeHash, maxDevices) {
   const eligibility = `code_hash = ? AND used_at IS NULL AND revoked = 0
     AND intended_email = ? AND expires_at IS NOT NULL AND expires_at > CURRENT_TIMESTAMP
     AND EXISTS (SELECT 1 FROM licenses WHERE email = ? AND status = 'active')
     AND (SELECT COUNT(*) FROM activations WHERE email = ? AND revoked = 0) < ?`;
-  const results = await env.DB.batch([
-    env.DB.prepare(`INSERT INTO activations (device_id, code_hash, email, device_name)
+
+  // A Mac can already have an activation after the app's local session has
+  // been removed or an owner has issued a replacement code. `device_id` is
+  // intentionally unique, so reserve the new valid code and rebind that same
+  // active device rather than attempting a duplicate INSERT.
+  const existing = await env.DB.prepare("SELECT email, revoked FROM activations WHERE device_id = ?")
+    .bind(device.id).first();
+  if (existing) {
+    if (existing.email !== email || existing.revoked) return false;
+    const reserved = await env.DB.prepare(`UPDATE activation_codes
+      SET used_at = CURRENT_TIMESTAMP, activated_email = ?, activated_device_id = ?
+      WHERE code_hash = ? AND used_at IS NULL AND revoked = 0 AND intended_email = ?
+        AND expires_at IS NOT NULL AND expires_at > CURRENT_TIMESTAMP
+        AND EXISTS (SELECT 1 FROM licenses WHERE email = ? AND status = 'active')`)
+      .bind(email, device.id, codeHash, email, email)
+      .run();
+    if ((reserved.meta?.changes ?? 0) !== 1) return false;
+    try {
+      const rebound = await env.DB.prepare(`UPDATE activations
+        SET code_hash = ?, device_name = ?, revoked = 0, last_seen_at = CURRENT_TIMESTAMP
+        WHERE device_id = ? AND email = ?`)
+        .bind(codeHash, device.name, device.id, email)
+        .run();
+      if ((rebound.meta?.changes ?? 0) === 1) return true;
+    } catch (_) {
+      // Release only the code this request has just reserved.
+    }
+    await env.DB.prepare(`UPDATE activation_codes
+      SET used_at = NULL, activated_email = NULL, activated_device_id = NULL
+      WHERE code_hash = ? AND activated_email = ? AND activated_device_id = ?`)
+      .bind(codeHash, email, device.id).run();
+    return false;
+  }
+
+  let inserted;
+  try {
+    inserted = await env.DB.prepare(`INSERT INTO activations (device_id, code_hash, email, device_name)
       SELECT ?, code_hash, ?, ? FROM activation_codes WHERE ${eligibility}`)
-      .bind(device.id, email, device.name, codeHash, email, email, email, maxDevices),
-    env.DB.prepare(`UPDATE activation_codes SET used_at = CURRENT_TIMESTAMP, activated_email = ?, activated_device_id = ?
+      .bind(device.id, email, device.name, codeHash, email, email, email, maxDevices)
+      .run();
+  } catch (cause) {
+    const detail = String(cause instanceof Error ? cause.message : cause).slice(0, 160);
+    throw new PublicError(`Activation database insert failed: ${detail}`, 500);
+  }
+  if ((inserted.meta?.changes ?? 0) !== 1) return false;
+
+  try {
+    const marked = await env.DB.prepare(`UPDATE activation_codes SET used_at = CURRENT_TIMESTAMP, activated_email = ?, activated_device_id = ?
       WHERE code_hash = ? AND used_at IS NULL AND revoked = 0 AND intended_email = ?
       AND EXISTS (SELECT 1 FROM activations WHERE device_id = ? AND code_hash = ? AND email = ?)`)
-      .bind(email, device.id, codeHash, email, device.id, codeHash, email),
-  ]);
-  return (results[0]?.meta?.changes ?? 0) === 1 && (results[1]?.meta?.changes ?? 0) === 1;
+      .bind(email, device.id, codeHash, email, device.id, codeHash, email)
+      .run();
+    if ((marked.meta?.changes ?? 0) === 1) return true;
+  } catch (cause) {
+    // The cleanup below makes a failed mark safe to retry.
+  }
+
+  await env.DB.prepare("DELETE FROM activations WHERE device_id = ? AND code_hash = ? AND email = ?")
+    .bind(device.id, codeHash, email).run();
+  return false;
+}
+
+async function hasExistingActivation(env, email, deviceId, codeHash) {
+  const activation = await env.DB.prepare(`SELECT 1
+    FROM activations a
+    JOIN activation_codes c ON c.code_hash = a.code_hash
+    JOIN licenses l ON l.email = a.email
+    WHERE a.email = ? AND a.device_id = ? AND a.code_hash = ?
+      AND a.revoked = 0 AND c.revoked = 0 AND l.status = 'active'`)
+    .bind(email, deviceId, codeHash).first();
+  return Boolean(activation);
 }
 
 async function validate(request, env) {
@@ -123,6 +195,10 @@ async function provisionLicence(request, env) {
 }
 
 async function enforceRateLimit(request, env, scope) {
+  // The Worker must remain usable when a dashboard/manual deployment has not
+  // carried over the optional Rate Limiting binding.  Rate limiting is a
+  // defence in depth feature; it must never turn every activation into 500.
+  if (!env.AUTH_RATE_LIMIT || typeof env.AUTH_RATE_LIMIT.limit !== "function") return;
   const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
   if (!(await env.AUTH_RATE_LIMIT.limit({ key: `sharespider:${scope}:${ip}` })).success) throw new PublicError("Too many attempts. Try again in a minute.", 429);
 }

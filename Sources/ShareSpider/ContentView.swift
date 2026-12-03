@@ -3,6 +3,22 @@ import AppKit
 import Charts
 import UniformTypeIdentifiers
 
+private enum AIVisibilityDateMode: String, CaseIterable, Identifiable {
+    case single = "Один съём"
+    case recent = "Последние съёмы"
+    case compare = "Сравнить даты"
+    case period = "Период"
+    var id: String { rawValue }
+}
+
+private struct AIQueryFanOutRow: Identifiable {
+    let sourcePrompt: String
+    let phrase: String
+    let similarity: Double
+    let externalBrands: [String]
+    var id: String { "\(sourcePrompt)\u{1F}|\(phrase)" }
+}
+
 /// Toolbar views can be recomputed many times while macOS restores a window.
 /// Resolving a package resource from `body` made that restoration loop spend
 /// every pass opening the bundle again, delaying the first interactive frame.
@@ -58,6 +74,47 @@ struct WebdeloStudioLogo: View {
                 .frame(width: 104, height: 34)
                 .accessibilityLabel("Webdelo Studio")
         }
+    }
+}
+
+@MainActor
+private enum AIProviderAssets {
+    static let images: [String: NSImage] = {
+        [
+            ("alise", "png"), ("google", "png"), ("qwen", "png"), ("yandex", "png"),
+            ("claude", "svg"), ("deepseek", "svg"), ("gemini", "svg"),
+            ("google-ai-overview", "svg"), ("grok", "svg"), ("openai", "svg"), ("perplexity", "svg")
+        ]
+            .reduce(into: [:]) { images, resource in
+                // SwiftPM flattens processed resource subfolders in the
+                // generated bundle, hence no `ai-provider` subdirectory here.
+                guard let url = Bundle.module.url(forResource: resource.0, withExtension: resource.1),
+                      let image = NSImage(contentsOf: url) else { return }
+                images[resource.0] = image
+            }
+    }()
+}
+
+/// A compact provider mark for system pickers.  The supplied SVGs are bundled
+/// into the app; the fallback keeps other systems clear while their icon has
+/// not yet been supplied.
+struct AIProviderIcon: View {
+    let engine: AISearchEngine
+    var size: CGFloat = 18
+
+    var body: some View {
+        Group {
+            if let name = engine.bundledIconName, let image = AIProviderAssets.images[name] {
+                Image(nsImage: image)
+                    .resizable().scaledToFit()
+            } else {
+                Image(systemName: engine == .google ? "magnifyingglass" : "sparkle")
+                    .resizable().scaledToFit()
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityLabel(engine.shortTitle)
     }
 }
 
@@ -166,9 +223,67 @@ struct ScenariosView: View {
     private var parsedURLs: [String] { batchURLs.components(separatedBy: CharacterSet(charactersIn: "\n,; ")).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } }
 }
 
+/// A deliberately lightweight replacement for a video backdrop in the three
+/// module sidebars.  It uses two large, slow Core Animation-friendly gradient
+/// blobs beneath Material; no video decoding, timers or Canvas redraw loop.
+enum ModuleSidebarStyle {
+    static let width: CGFloat = 300
+}
+
+struct ModuleSidebarBackdrop: View {
+    @State private var shifted = false
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.78, green: 0.88, blue: 0.92), Color(red: 0.91, green: 0.84, blue: 0.88), Color(red: 0.89, green: 0.91, blue: 0.80)],
+                startPoint: shifted ? .topTrailing : .bottomLeading,
+                endPoint: shifted ? .bottomLeading : .topTrailing
+            )
+            Circle()
+                .fill(Color.cyan.opacity(0.32))
+                .frame(width: 310, height: 310)
+                .offset(x: shifted ? 110 : -120, y: shifted ? -150 : 180)
+                .blur(radius: 42)
+            Circle()
+                .fill(Color.purple.opacity(0.20))
+                .frame(width: 300, height: 300)
+                .offset(x: shifted ? -120 : 130, y: shifted ? 220 : -120)
+                .blur(radius: 48)
+            Rectangle().fill(.ultraThinMaterial)
+            Rectangle().fill(Color.white.opacity(0.10))
+        }
+        .compositingGroup()
+        .onAppear {
+            withAnimation(.easeInOut(duration: 18).repeatForever(autoreverses: true)) {
+                shifted = true
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// The AI report header deliberately reuses the *exact* soft colour field of
+/// the project sidebar. Keeping this as a separate semantic view makes the
+/// table intent clear, while preventing the two areas from drifting apart.
+struct AITableHeaderBackdrop: View {
+    var body: some View {
+        ModuleSidebarBackdrop()
+    }
+}
+
+extension View {
+    func moduleSidebarGlass(cornerRadius: CGFloat = 10) -> some View {
+        background(ModuleSidebarBackdrop())
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).stroke(Color.white.opacity(0.28)))
+    }
+}
+
 struct ProjectJournalView: View {
     @ObservedObject var model: CrawlViewModel
     @ObservedObject var journal: ProjectJournalStore
+    @ObservedObject var aiProjects: AISearchProjectStore
     var embedded = false
     @Environment(\.dismiss) private var dismiss
     @State private var selectedID: UUID?
@@ -182,7 +297,40 @@ struct ProjectJournalView: View {
     @State private var scheduleStatus = ""
     @State private var auditToken = ""
     @State private var auditTokenStatus = ""
+    @State private var projectProxyCountry = "DIRECT"
     @State private var selectedJournalSection: String?
+    @State private var projectAIPromptFolderID: UUID?
+    @State private var projectAIPromptBatch = ""
+    @State private var projectAIPromptImporting = false
+    @State private var projectAINewFolderName = ""
+    @State private var projectAISelectedQueryIDs: Set<UUID> = []
+    @State private var projectAIMoveTargetFolderID: UUID?
+    @State private var projectAIAliases = ""
+    @State private var projectAIEngines: Set<AISearchEngine> = [.alice, .googleAI]
+    @State private var projectAILanguage = "ru"
+    @State private var projectAICountry = "RU"
+    @State private var projectAIUULE = ""
+    @State private var projectAIDevice: AISearchDevice = .desktop
+    @State private var projectAIProxyCountry = "DIRECT"
+    @State private var projectAIExtraParameters = ""
+    @State private var projectWorkspaceTab = 0
+    @State private var projectAIVisibilityMode = "all"
+    @State private var projectAIVisibilityRunID: UUID?
+    @State private var projectAIVisibilityDateMode: AIVisibilityDateMode = .single
+    @State private var projectAIRecentRunCount = 2
+    @State private var projectAIComparisonFirstDate = Date()
+    @State private var projectAIComparisonLastDate = Date()
+    @State private var projectAIShowLatestSnapshots = true
+    @State private var projectAIShowHiddenMetrics = false
+    @State private var projectAIShowPromptComments = false
+    @State private var projectAIShowOnlyFound = false
+    @State private var projectAIRunning = false
+    @State private var projectAIStatus = ""
+    @State private var selectedAIResult: AISearchResult?
+    @State private var projectAIEventLog: [String] = []
+    @State private var projectAIPartialResults: [AISearchResult] = []
+    @State private var projectAIRunID: UUID?
+    @State private var projectAIRunDate = Date()
     private var selected: SEOProject? { journal.projects.first { $0.id == selectedID } ?? journal.projects.first }
 
     @ViewBuilder var body: some View {
@@ -192,6 +340,8 @@ struct ProjectJournalView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .onAppear { syncSchedule() }
                 .onChange(of: selectedID) { _, _ in syncSchedule() }
+                .sheet(item: $selectedAIResult) { aiResult in aiAnswerSheet(aiResult) }
+                .fileImporter(isPresented: $projectAIPromptImporting, allowedContentTypes: [.plainText, .commaSeparatedText]) { importProjectAIPromptFile($0) }
         } else {
             journalContent
                 .padding(20)
@@ -204,6 +354,8 @@ struct ProjectJournalView: View {
                 }
                 .onAppear { syncSchedule() }
                 .onChange(of: selectedID) { _, _ in syncSchedule() }
+                .sheet(item: $selectedAIResult) { aiResult in aiAnswerSheet(aiResult) }
+                .fileImporter(isPresented: $projectAIPromptImporting, allowedContentTypes: [.plainText, .commaSeparatedText]) { importProjectAIPromptFile($0) }
         }
     }
 
@@ -215,6 +367,7 @@ struct ProjectJournalView: View {
                 if embedded { Text("Select a project to review its history and findings.").font(.caption).foregroundStyle(.secondary) }
             }
             GeometryReader { proxy in
+            let sidebarWidth = ModuleSidebarStyle.width
             HStack(alignment: .top, spacing: 14) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Projects").font(.headline)
@@ -232,29 +385,53 @@ struct ProjectJournalView: View {
                         }.padding(.trailing, 5)
                     }.frame(width: 245).frame(maxHeight: .infinity).overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
                     Divider()
-                    TextField("Project name", text: $name)
-                    TextField("Start URL", text: $url)
-                    Picker("Type", selection: $kind) { ForEach(ProjectKind.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.menu)
-                    Button("Add project") { let projectName = name.trimmingCharacters(in: .whitespacesAndNewlines); guard !projectName.isEmpty, URL(string: url) != nil else { return }; journal.add(name: projectName, startURL: url, kind: kind); selectedID = journal.projects.last?.id; name = ""; url = "https://" }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || url == "https://")
-                    Divider()
-                    Text("Bulk import").font(.headline)
-                    Text("One project per line: Name https://example.com").font(.caption).foregroundStyle(.secondary)
-                    TextEditor(text: $importText).font(.caption.monospaced()).overlay(RoundedRectangle(cornerRadius: 5).stroke(.quaternary)).frame(height: 100)
-                    Button("Import projects") {
-                        let summary = journal.importProjects(from: importText, kind: kind)
-                        importStatus = "Added: \(summary.added) · already present: \(summary.duplicates)" + (summary.invalidLines.isEmpty ? "" : " · skipped: \(summary.invalidLines.count)")
-                        if selectedID == nil { selectedID = journal.projects.last?.id }
+                    // Keep the controls compact while the sidebar itself stays
+                    // the shared width used by Projects, AI Search and SEO TXT.
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("Project name", text: $name)
+                        TextField("Start URL", text: $url)
+                        Picker("Type", selection: $kind) { ForEach(ProjectKind.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.menu)
+                        Button("Add project") { let projectName = name.trimmingCharacters(in: .whitespacesAndNewlines); guard !projectName.isEmpty, URL(string: url) != nil else { return }; journal.add(name: projectName, startURL: url, kind: kind); selectedID = journal.projects.last?.id; name = ""; url = "https://" }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || url == "https://")
+                        Divider()
+                        Text("Bulk import").font(.headline)
+                        Text("One project per line: Name https://example.com").font(.caption).foregroundStyle(.secondary)
+                        TextEditor(text: $importText).font(.caption.monospaced()).overlay(RoundedRectangle(cornerRadius: 5).stroke(.quaternary)).frame(height: 100)
+                        Button("Import projects") {
+                            let summary = journal.importProjects(from: importText, kind: kind)
+                            importStatus = "Added: \(summary.added) · already present: \(summary.duplicates)" + (summary.invalidLines.isEmpty ? "" : " · skipped: \(summary.invalidLines.count)")
+                            if selectedID == nil { selectedID = journal.projects.last?.id }
+                        }
+                        .disabled(importText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if !importStatus.isEmpty { Text(importStatus).font(.caption).foregroundStyle(.secondary) }
                     }
-                    .disabled(importText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if !importStatus.isEmpty { Text(importStatus).font(.caption).foregroundStyle(.secondary) }
+                    .padding(.horizontal, 10)
+                    .frame(width: 245, alignment: .leading)
                 }
-                .frame(width: max(260, proxy.size.width * 0.30), alignment: .leading)
+                // Keep the project creation/import pane compact instead of
+                // allowing its multiline importer to consume the workspace.
+                .frame(width: sidebarWidth, alignment: .leading)
+                .moduleSidebarGlass()
                 Divider()
                 ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 10) {
                     if let project = selected {
+                        Picker("Раздел проекта", selection: $projectWorkspaceTab) {
+                            Text("Технический аудит").tag(0)
+                            Text("AI Settings").tag(1)
+                            Text("AI Visibility").tag(2)
+                        }.pickerStyle(.segmented)
+                        if projectWorkspaceTab == 0 {
                         HStack { VStack(alignment: .leading) { Text(project.name).font(.title3.weight(.semibold)); Text(project.startURL).foregroundStyle(.secondary) }; Spacer(); Button("Run project") { run(project) }.buttonStyle(.borderedProminent); Button(role: .destructive) { journal.remove(project); selectedID = journal.projects.first?.id } label: { Image(systemName: "trash") }.buttonStyle(.borderless) }
                         Text("Latest check: \(project.latestRun?.date.formatted(date: .abbreviated, time: .shortened) ?? "not run yet") · \(project.latestRun?.urlCount ?? 0) URLs").font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Text("Proxy Country").font(.subheadline.weight(.semibold))
+                            Picker("Proxy Country", selection: $projectProxyCountry) {
+                                ForEach(DecodoProxyCountry.all) { country in Text(country.name).tag(country.code) }
+                            }
+                            .labelsHidden().frame(width: 220)
+                            .onChange(of: projectProxyCountry) { _, value in journal.updateProxyCountry(projectID: project.id, countryCode: value) }
+                            Text(projectProxyCountry == "DIRECT" ? "Direct connection" : "Decodo residential proxy").font(.caption).foregroundStyle(.secondary)
+                        }
                         VStack(alignment: .leading, spacing: 5) {
                             Text("X-BD-Audit token").font(.subheadline.weight(.semibold))
                             HStack(spacing: 8) {
@@ -287,10 +464,17 @@ struct ProjectJournalView: View {
                         if !project.runs.isEmpty {
                             errorHistoryTable(project)
                         } else { Text("No errors have been recorded yet. Run the project to create its first journal entry.").foregroundStyle(.secondary) }
+                        } else if projectWorkspaceTab == 1 {
+                            Text(project.name).font(.title3.weight(.semibold))
+                            projectAIPrompts(project)
+                        } else {
+                            Text(project.name).font(.title3.weight(.semibold))
+                            projectAIVisibility(project)
+                        }
                     } else { ContentUnavailableView("Select or add a project", systemImage: "folder") }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 8)
                 }
-                .frame(width: max(320, proxy.size.width * 0.70 - 22), alignment: .leading)
+                .frame(width: max(320, proxy.size.width - sidebarWidth - 22), alignment: .leading)
             }
             }
         }
@@ -304,7 +488,1137 @@ struct ProjectJournalView: View {
         regularTime = value?.regularCheckTime ?? Date()
         scheduleStatus = ""
         auditToken = value.map { ProjectAuditTokenStore.load(projectID: $0.id) } ?? ""
+        projectProxyCountry = value?.proxyCountryCode ?? "DIRECT"
+        let monitor = value.flatMap { aiProjects.project(forSiteURL: $0.startURL) }
+        projectAIPromptFolderID = monitor?.folders.first?.id
+        projectAISelectedQueryIDs.removeAll()
+        projectAIMoveTargetFolderID = monitor?.folders.first?.id
+        projectAIPromptBatch = ""
+        projectAINewFolderName = ""
+        projectAIAliases = monitor?.brandAliases.joined(separator: ", ") ?? value?.name ?? ""
+        projectAIEngines = monitor?.engines ?? [.alice, .googleAI]
+        projectAILanguage = monitor?.language ?? "ru"
+        projectAICountry = monitor?.country ?? "RU"
+        projectAIUULE = monitor?.uule ?? ""
+        projectAIDevice = monitor?.device ?? .desktop
+        projectAIProxyCountry = monitor?.proxyCountryCode ?? "DIRECT"
+        projectAIExtraParameters = monitor?.extraGETParameters ?? ""
+        if let monitor, let latest = aiProjects.runs[monitor.id]?.first {
+            projectAIComparisonLastDate = latest.date
+            projectAIComparisonFirstDate = aiProjects.runs[monitor.id]?.dropFirst().first?.date ?? latest.date
+        }
         auditTokenStatus = ""
+    }
+    @ViewBuilder private func projectAIVisibility(_ project: SEOProject) -> some View {
+        if let monitor = aiProjects.project(forSiteURL: project.startURL) {
+            // Failed connection attempts stay in the log, but they have no
+            // rows to render. A later empty run must not hide the last real
+            // visibility snapshot in the results table.
+            let allRuns = Array((aiProjects.runs[monitor.id] ?? []).prefix(30))
+            let runs = allRuns.filter { !$0.results.isEmpty }
+            let latestFailedRun = allRuns.first { $0.results.isEmpty && !$0.error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            let fanOutRows = fanOutExportRows(for: monitor)
+            let engines = monitor.engines.sorted { $0.shortTitle < $1.shortTitle }
+            let chosenRun = runs.first(where: { $0.id == projectAIVisibilityRunID }) ?? runs.first
+            let previousRun = chosenRun.flatMap { active in runs.drop { $0.id != active.id }.dropFirst().first }
+            let firstComparedRun = run(on: projectAIComparisonFirstDate, from: runs)
+            let lastComparedRun = run(on: projectAIComparisonLastDate, from: runs)
+            let periodRuns = runs.filter { run in
+                let start = Calendar.current.startOfDay(for: min(projectAIComparisonFirstDate, projectAIComparisonLastDate))
+                let end = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: max(projectAIComparisonFirstDate, projectAIComparisonLastDate))) ?? Date.distantFuture
+                return run.date >= start && run.date < end
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Позиции бренда по промтам").font(.headline)
+                    Spacer()
+                    Button(projectAIRunning ? "Start AI…" : "Start AI", systemImage: "play.fill") { startAI(monitor) }
+                        .buttonStyle(.borderedProminent).disabled(projectAIRunning || monitor.queries.isEmpty)
+                    Button("Export Fan-out CSV", systemImage: "square.and.arrow.down") {
+                        URLListTransfer.export(
+                            name: "ai-fan-out-statistics",
+                            header: ["Fan-out phrase", "Occurrences", "Source prompts", "AI systems", "First seen", "Last seen", "Already tracked"],
+                            rows: fanOutRows,
+                            site: monitor.siteURL
+                        )
+                    }
+                    .disabled(fanOutRows.isEmpty)
+                }
+                if !projectAIStatus.isEmpty { Text(projectAIStatus).font(.caption).foregroundStyle(.secondary) }
+                if let latestFailedRun {
+                    Label("Последняя попытка не дала данных: \(latestFailedRun.error)", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                        .help(latestFailedRun.error)
+                }
+                if !fanOutRows.isEmpty {
+                    Text("Fan-out: \(fanOutRows.count) уникальных фраз во всех сохранённых съёмах. CSV поможет выбрать фразы для добавления в мониторинг.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Picker("Режим", selection: $projectAIVisibilityMode) {
+                    Text("Все AI").tag("all")
+                    ForEach(engines) { engine in Text(engine.shortTitle).tag(engine.rawValue) }
+                }.pickerStyle(.segmented)
+                if projectAIVisibilityMode == "all" {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Picker("Показать", selection: $projectAIVisibilityDateMode) {
+                            ForEach(AIVisibilityDateMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
+                        }
+                        .pickerStyle(.segmented)
+                        if projectAIVisibilityDateMode == .single {
+                            HStack {
+                                Picker("Дата съёма", selection: $projectAIVisibilityRunID) {
+                                    if let latest = runs.first { Text("Последняя · \(latest.date.formatted(date: .abbreviated, time: .shortened))").tag(Optional(latest.id)) }
+                                    if runs.count > 1, let previous = runs.dropFirst().first { Text("Предпоследняя · \(previous.date.formatted(date: .abbreviated, time: .shortened))").tag(Optional(previous.id)) }
+                                    if runs.count > 2 { Divider(); ForEach(runs.dropFirst(2)) { run in Text(run.date.formatted(date: .abbreviated, time: .shortened)).tag(Optional(run.id)) } }
+                                }.frame(maxWidth: 310)
+                                Toggle("Скрытые данные AI", isOn: $projectAIShowHiddenMetrics)
+                                    .toggleStyle(.checkbox).font(.caption)
+                                Toggle("Комментарий под фразой", isOn: $projectAIShowPromptComments)
+                                    .toggleStyle(.checkbox).font(.caption)
+                                Toggle("Только позиции или упоминания", isOn: $projectAIShowOnlyFound)
+                                    .toggleStyle(.checkbox).font(.caption)
+                            }
+                        } else if projectAIVisibilityDateMode == .recent {
+                            Stepper("Показать последних непустых съёмов: \(min(projectAIRecentRunCount, runs.count))", value: $projectAIRecentRunCount, in: 2...5)
+                                .disabled(runs.count < 2)
+                            Text("Слева — новые даты. Сначала отображается группа позиций, затем группа упоминаний.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            HStack(spacing: 14) {
+                                DatePicker(projectAIVisibilityDateMode == .compare ? "Первая дата" : "Начало периода", selection: $projectAIComparisonFirstDate, displayedComponents: .date)
+                                DatePicker(projectAIVisibilityDateMode == .compare ? "Вторая дата" : "Конец периода", selection: $projectAIComparisonLastDate, displayedComponents: .date)
+                                Text("Доступно съёмов: \(projectAIVisibilityDateMode == .period ? periodRuns.count : runs.count)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Text("В этом режиме показаны только позиции и цитирование бренда.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Toggle("Показывать текстовые снапшоты", isOn: $projectAIShowLatestSnapshots)
+                    .font(.caption)
+                if runs.isEmpty {
+                    Text("Здесь появятся позиции и история после первого запуска AI-мониторинга.").foregroundStyle(.secondary)
+                } else if projectAIVisibilityMode == "all", projectAIVisibilityDateMode == .compare,
+                          let firstComparedRun, let lastComparedRun {
+                    aiDateComparisonTable(monitor: monitor, engines: engines, older: firstComparedRun, newer: lastComparedRun, title: "Сравнение: \(firstComparedRun.date.formatted(date: .numeric, time: .omitted)) → \(lastComparedRun.date.formatted(date: .numeric, time: .omitted))")
+                } else if projectAIVisibilityMode == "all", projectAIVisibilityDateMode == .period,
+                          let older = periodRuns.last, let newer = periodRuns.first {
+                    aiDateComparisonTable(monitor: monitor, engines: engines, older: older, newer: newer, title: "Период: \(older.date.formatted(date: .numeric, time: .omitted)) → \(newer.date.formatted(date: .numeric, time: .omitted))")
+                } else if projectAIVisibilityMode == "all", projectAIVisibilityDateMode == .recent {
+                    aiRecentRunsTable(monitor: monitor, engines: engines, runs: Array(runs.prefix(projectAIRecentRunCount)))
+                } else if projectAIVisibilityMode == "all", let chosenRun {
+                    allAIVisibilityTable(monitor: monitor, engines: engines, current: chosenRun, previous: previousRun, showHiddenMetrics: projectAIShowHiddenMetrics, showSnapshots: projectAIShowLatestSnapshots)
+                } else if let engine = engines.first(where: { $0.rawValue == projectAIVisibilityMode }) {
+                    singleAIHistoryTable(monitor: monitor, engine: engine, runs: runs, latestWithSnapshots: projectAIShowLatestSnapshots)
+                }
+                if projectAIVisibilityMode == "all", projectAIVisibilityDateMode == .single, let chosenRun {
+                    let rows = fanOutAnalysisRows(in: chosenRun)
+                    if !rows.isEmpty { aiFanOutAnalysisTable(rows: rows) }
+                }
+            }
+        } else {
+            ContentUnavailableView("AI-мониторинг не включён", systemImage: "sparkle.magnifyingglass", description: Text("Откройте AI Settings и включите мониторинг для этого сайта."))
+        }
+    }
+
+    /// The screenshot filter deliberately follows the displayed run(s), not
+    /// the all-time history: a row remains only if this view contains either
+    /// a rankable project position or a textual brand mention.
+    private func visibleAIQueries(in monitor: AISearchProject, engines: [AISearchEngine], runs: [AISearchRun]) -> [AISearchQuery] {
+        guard projectAIShowOnlyFound else { return monitor.queries }
+        let allowed = Set(engines)
+        let foundIDs = Set(runs.flatMap(\.results).compactMap { result -> UUID? in
+            guard allowed.contains(result.engine), result.positionInAnswer != nil || result.brandMention else { return nil }
+            return result.queryID
+        })
+        return monitor.queries.filter { foundIDs.contains($0.id) }
+    }
+
+    private func allAIVisibilityTable(monitor: AISearchProject, engines: [AISearchEngine], current: AISearchRun, previous: AISearchRun?, showHiddenMetrics: Bool, showSnapshots: Bool) -> some View {
+        // 3 cm is roughly 85 macOS points.  The expanded layout deliberately
+        // reserves this space so every metric belongs to one continuous row.
+        let expandedRowHeight: CGFloat = showHiddenMetrics ? 85 : 0
+        // A report with one selected AI should fill the same work area as the
+        // log below it.  With several AI systems the compact widths preserve
+        // practical horizontal scrolling instead.
+        let singleAI = engines.count == 1
+        let promptWidth: CGFloat = singleAI ? 500 : 300
+        let shareWidth: CGFloat = singleAI ? 125 : 72
+        let stabilityWidth: CGFloat = singleAI ? 120 : 70
+        let positionWidth: CGFloat = singleAI ? 140 : 88
+        let mentionWidth: CGFloat = singleAI ? 130 : 82
+        // The enclosing project view owns vertical scrolling.  Keep only a
+        // horizontal rail here so the entire result table grows with queries.
+        return ScrollView(.horizontal, showsIndicators: true) {
+            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow {
+                    aiTableCell(width: promptWidth, header: true) { Text("Prompt") }
+                    aiTableCell(width: shareWidth, header: true) { Text("Share of Voice") }
+                    aiTableCell(width: stabilityWidth, header: true) { Text("Stability") }
+                    ForEach(engines) { engine in
+                        aiTableCell(width: positionWidth, header: true) { aiMetricHeader(engine, type: "Position") }
+                        aiTableCell(width: mentionWidth, header: true) { aiMetricHeader(engine, type: "Mention") }
+                        if showHiddenMetrics && supportsHiddenMetrics(engine) {
+                            aiTableCell(width: 220, header: true) { Text("\(engine.shortTitle) · Fan-out") }
+                            ForEach(hiddenMetricTitles, id: \.self) { title in aiTableCell(width: hiddenMetricWidth(title), header: true) { Text("\(engine.shortTitle) · \(title)") } }
+                        }
+                    }
+                    if showSnapshots { aiTableCell(width: 340, header: true) { Text("Text snapshot") } }
+                    aiTableCell(width: 260, header: true) { Text("Comment / translation") }
+                }
+                ForEach(visibleAIQueries(in: monitor, engines: engines, runs: [current])) { query in
+                    let cluster = clusterMetrics(query: query, monitor: monitor, engines: engines, runs: Array((aiProjects.runs[monitor.id] ?? []).prefix(30)))
+                    GridRow {
+                        aiTableCell(width: promptWidth, minHeight: expandedRowHeight) { promptWithFolder(query, monitor: monitor, expanded: showHiddenMetrics) }
+                        aiTableCell(width: shareWidth, minHeight: expandedRowHeight) { Text(cluster.shareOfVoice) }
+                        aiTableCell(width: stabilityWidth, minHeight: expandedRowHeight) { Text(cluster.stability) }
+                        ForEach(engines) { engine in
+                            let currentResult = current.results.last { $0.queryID == query.id && $0.engine == engine }
+                            let currentPosition = currentResult?.positionInAnswer
+                            let previousPosition = previous?.results.last { $0.queryID == query.id && $0.engine == engine }?.positionInAnswer
+                            aiTableCell(width: positionWidth, minHeight: expandedRowHeight) { resultCell(result: currentResult, current: currentPosition, previous: previousPosition, siteURL: monitor.siteURL) }
+                            aiTableCell(width: mentionWidth, minHeight: expandedRowHeight) { mentionCell(result: currentResult) }
+                            if showHiddenMetrics && supportsHiddenMetrics(engine) {
+                                aiTableCell(width: 220, minHeight: expandedRowHeight) { hiddenMetricCell("Fan-out", result: currentResult) }
+                                ForEach(hiddenMetricTitles, id: \.self) { title in aiTableCell(width: hiddenMetricWidth(title), minHeight: expandedRowHeight) { hiddenMetricCell(title, result: currentResult) } }
+                            }
+                        }
+                        if showSnapshots {
+                            let snapshot = engines.compactMap { engine in current.results.last { $0.queryID == query.id && $0.engine == engine } }.first
+                            aiTableCell(width: 340, minHeight: expandedRowHeight) { snapshotPreview(snapshot) }
+                        }
+                        aiTableCell(width: 260, minHeight: expandedRowHeight) { queryCommentCell(query) }
+                    }
+                }
+            }.font(.caption).background(Color.white).overlay(Rectangle().stroke(Color.gray.opacity(0.3), lineWidth: 0.5))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func fanOutAnalysisRows(in run: AISearchRun) -> [AIQueryFanOutRow] {
+        var seen = Set<String>()
+        var rows: [AIQueryFanOutRow] = []
+        for result in run.results {
+            for rawPhrase in result.hiddenMetrics.queryFanOut {
+                let phrase = rawPhrase.trimmingCharacters(in: .whitespacesAndNewlines)
+                let identity = "\(result.query.lowercased())|\(phrase.lowercased())"
+                guard !phrase.isEmpty, seen.insert(identity).inserted else { continue }
+                rows.append(AIQueryFanOutRow(
+                    sourcePrompt: result.query,
+                    phrase: phrase,
+                    similarity: lexicalSimilarity(result.query, phrase),
+                    externalBrands: externalBrands(in: phrase)
+                ))
+            }
+        }
+        return rows.sorted { lhs, rhs in
+            lhs.sourcePrompt == rhs.sourcePrompt
+                ? lhs.phrase.localizedCaseInsensitiveCompare(rhs.phrase) == .orderedAscending
+                : lhs.sourcePrompt.localizedCaseInsensitiveCompare(rhs.sourcePrompt) == .orderedAscending
+        }
+    }
+
+    private func lexicalSimilarity(_ source: String, _ candidate: String) -> Double {
+        let ignored: Set<String> = ["agentur", "deutschland", "website", "web", "und", "für", "mit", "eine", "einen", "der", "die", "das", "in", "von", "zu", "wie", "ist", "kann", "welche"]
+        func tokens(_ value: String) -> Set<String> {
+            Set(value.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { $0.count > 2 && !ignored.contains($0) })
+        }
+        let left = tokens(source), right = tokens(candidate)
+        guard !left.isEmpty || !right.isEmpty else { return 0 }
+        return Double(left.intersection(right).count) / Double(left.union(right).count)
+    }
+
+    private func externalBrands(in phrase: String) -> [String] {
+        let names = ["Google", "ChatGPT", "Gemini", "HubSpot", "Salesforce", "Shopware", "Magento", "WordPress", "TYPO3", "React", "GROHE", "BWT", "Quooker", "SodaStream", "Aarke"]
+        let lower = phrase.lowercased()
+        return names.filter { brand in
+            let normalized = brand.lowercased()
+            return normalized != "webdelo" && lower.contains(normalized)
+        }
+    }
+
+    private func aiFanOutAnalysisTable(rows: [AIQueryFanOutRow]) -> some View {
+        GroupBox("Fan-out выбранного съёма · \(rows.count) фраз") {
+            ScrollView(.horizontal, showsIndicators: true) {
+                Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                    GridRow {
+                        aiTableCell(width: 350, header: true) { Text("Source prompt") }
+                        aiTableCell(width: 570, header: true) { Text("Fan-out") }
+                        aiTableCell(width: 220, header: true) { Text("Similarity / other brands") }
+                    }
+                    ForEach(rows) { row in
+                        GridRow {
+                            aiTableCell(width: 350) { Text(row.sourcePrompt).lineLimit(3) }
+                            aiTableCell(width: 570) { Text(row.phrase).lineLimit(3) }
+                            aiTableCell(width: 220) {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Text("\(Int((row.similarity * 100).rounded()))%")
+                                    if !row.externalBrands.isEmpty {
+                                        Label(row.externalBrands.joined(separator: ", "), systemImage: "exclamationmark.triangle.fill")
+                                            .foregroundStyle(.orange)
+                                            .lineLimit(2)
+                                            .help("Внешние бренды в Fan-out: \(row.externalBrands.joined(separator: ", "))")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .font(.caption)
+                .background(Color.white)
+                .overlay(Rectangle().stroke(Color.gray.opacity(0.3), lineWidth: 0.5))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// History is deliberately grouped by metric rather than date: scanning
+    /// adjacent position cells is how analysts compare rankings, while the
+    /// following block keeps all mentions together. `runs` is newest-first.
+    private func aiRecentRunsTable(monitor: AISearchProject, engines: [AISearchEngine], runs: [AISearchRun]) -> some View {
+        ScrollView(.horizontal, showsIndicators: true) {
+            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                aiRecentRunsHeader(engines: engines, runs: runs)
+                ForEach(visibleAIQueries(in: monitor, engines: engines, runs: runs)) { query in
+                    aiRecentRunsRow(query: query, monitor: monitor, engines: engines, runs: runs)
+                }
+            }
+            .font(.caption)
+            .background(Color.white)
+            .overlay(Rectangle().stroke(Color.gray.opacity(0.3), lineWidth: 0.5))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private func aiRecentRunsHeader(engines: [AISearchEngine], runs: [AISearchRun]) -> some View {
+        GridRow {
+            aiTableCell(width: 300, header: true) { Text("Prompt") }
+            aiTableCell(width: 72, header: true) { Text("Share of Voice") }
+            aiTableCell(width: 70, header: true) { Text("Stability") }
+            ForEach(engines) { engine in
+                ForEach(runs) { run in
+                    aiTableCell(width: 88, header: true) { aiMetricHeader(engine, type: "Position", detail: run.date.formatted(date: .numeric, time: .omitted)) }
+                }
+            }
+            ForEach(engines) { engine in
+                ForEach(runs) { run in
+                    aiTableCell(width: 82, header: true) { aiMetricHeader(engine, type: "Mention", detail: run.date.formatted(date: .numeric, time: .omitted)) }
+                }
+            }
+            aiTableCell(width: 260, header: true) { Text("Comment / translation") }
+        }
+    }
+
+    @ViewBuilder private func aiRecentRunsRow(query: AISearchQuery, monitor: AISearchProject, engines: [AISearchEngine], runs: [AISearchRun]) -> some View {
+        let cluster = clusterMetrics(query: query, monitor: monitor, engines: engines, runs: runs)
+        GridRow {
+            aiTableCell(width: 300) { promptWithFolder(query, monitor: monitor) }
+            aiTableCell(width: 72) { Text(cluster.shareOfVoice) }
+            aiTableCell(width: 70) { Text(cluster.stability) }
+            ForEach(engines) { engine in
+                ForEach(Array(runs.enumerated()), id: \.element.id) { index, run in
+                    let result = run.results.last { $0.queryID == query.id && $0.engine == engine }
+                    let previous = index + 1 < runs.count ? runs[index + 1].results.last { $0.queryID == query.id && $0.engine == engine }?.positionInAnswer : nil
+                    aiTableCell(width: 88) { resultCell(result: result, current: result?.positionInAnswer, previous: previous, siteURL: monitor.siteURL) }
+                }
+            }
+            ForEach(engines) { engine in
+                ForEach(runs) { run in
+                    let result = run.results.last { $0.queryID == query.id && $0.engine == engine }
+                    aiTableCell(width: 82) { mentionCell(result: result) }
+                }
+            }
+            aiTableCell(width: 260) { queryCommentCell(query) }
+        }
+    }
+
+
+    /// Uses the last run on the selected calendar day.  This lets the date
+    /// controls behave like a rank-tracker calendar even when a project was
+    /// checked several times during one day.
+    private func run(on date: Date, from runs: [AISearchRun]) -> AISearchRun? {
+        let calendar = Calendar.current
+        return runs.filter { calendar.isDate($0.date, inSameDayAs: date) }.max { $0.date < $1.date }
+    }
+
+    private func aiDateComparisonTable(monitor: AISearchProject, engines: [AISearchEngine], older: AISearchRun, newer: AISearchRun, title: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            ScrollView(.horizontal, showsIndicators: true) {
+                Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                    GridRow {
+                    aiTableCell(width: 300, header: true) { Text("Prompt") }
+                        ForEach(engines) { engine in
+                            aiTableCell(width: 92, header: true) { aiMetricHeader(engine, type: "Position") }
+                            aiTableCell(width: 84, header: true) { aiMetricHeader(engine, type: "Citation") }
+                        }
+                        aiTableCell(width: 260, header: true) { Text("Comment / translation") }
+                    }
+                    ForEach(visibleAIQueries(in: monitor, engines: engines, runs: [older, newer])) { query in
+                        GridRow {
+                            aiTableCell(width: 300) { promptWithFolder(query, monitor: monitor) }
+                            ForEach(engines) { engine in
+                                let oldResult = older.results.last { $0.queryID == query.id && $0.engine == engine }
+                                let newResult = newer.results.last { $0.queryID == query.id && $0.engine == engine }
+                                aiTableCell(width: 92) { resultCell(result: newResult, current: newResult?.positionInAnswer, previous: oldResult?.positionInAnswer, siteURL: monitor.siteURL) }
+                                aiTableCell(width: 84) { citationCell(result: newResult) }
+                            }
+                            aiTableCell(width: 260) { queryCommentCell(query) }
+                        }
+                    }
+                }
+                .font(.caption)
+                .background(Color.white)
+                .overlay(Rectangle().stroke(Color.gray.opacity(0.3), lineWidth: 0.5))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    private func singleAIHistoryTable(monitor: AISearchProject, engine: AISearchEngine, runs: [AISearchRun], latestWithSnapshots: Bool) -> some View {
+        if latestWithSnapshots, let latest = runs.first {
+            let previous = runs.dropFirst().first
+            return AnyView(singleAILatestSnapshotTable(monitor: monitor, engine: engine, latest: latest, previous: previous, runs: runs))
+        }
+        return AnyView(singleAIAllDatesTable(monitor: monitor, engine: engine, runs: runs))
+    }
+    private func singleAILatestSnapshotTable(monitor: AISearchProject, engine: AISearchEngine, latest: AISearchRun, previous: AISearchRun?, runs: [AISearchRun]) -> some View {
+        ScrollView(.horizontal, showsIndicators: true) {
+            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow {
+                    aiTableCell(width: 290, header: true) { Text("Prompt") }
+                    aiTableCell(width: 72, header: true) { Text("Share of Voice") }
+                    aiTableCell(width: 70, header: true) { Text("Stability") }
+                    aiTableCell(width: 88, header: true) { aiMetricHeader(engine, type: "Position") }
+                    aiTableCell(width: 82, header: true) { aiMetricHeader(engine, type: "Mention") }
+                    aiTableCell(width: 340, header: true) { Text("Text snapshot") }
+                    aiTableCell(width: 260, header: true) { Text("Comment / translation") }
+                }
+                ForEach(visibleAIQueries(in: monitor, engines: [engine], runs: [latest])) { query in
+                    let cluster = clusterMetrics(query: query, monitor: monitor, engines: [engine], runs: runs)
+                    let result = latest.results.last { $0.queryID == query.id && $0.engine == engine }
+                    let previousPosition = previous?.results.last { $0.queryID == query.id && $0.engine == engine }?.positionInAnswer
+                    GridRow {
+                        aiTableCell(width: 290) { promptWithFolder(query, monitor: monitor) }
+                        aiTableCell(width: 72) { Text(cluster.shareOfVoice) }
+                        aiTableCell(width: 70) { Text(cluster.stability) }
+                        aiTableCell(width: 88) { resultCell(result: result, current: result?.positionInAnswer, previous: previousPosition, siteURL: monitor.siteURL) }
+                        aiTableCell(width: 82) { mentionCell(result: result) }
+                        aiTableCell(width: 340) { snapshotPreview(result) }
+                        aiTableCell(width: 260) { queryCommentCell(query) }
+                    }
+                }
+            }.font(.caption).background(Color.white).overlay(Rectangle().stroke(Color.gray.opacity(0.3), lineWidth: 0.5))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    private func singleAIAllDatesTable(monitor: AISearchProject, engine: AISearchEngine, runs: [AISearchRun]) -> some View {
+        ScrollView(.horizontal, showsIndicators: true) {
+            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow {
+                    aiTableCell(width: 300, header: true) { Text("Prompt") }
+                    aiTableCell(width: 72, header: true) { Text("Share of Voice") }
+                    aiTableCell(width: 70, header: true) { Text("Stability") }
+                    ForEach(runs) { run in aiTableCell(width: 64, header: true) { aiMetricHeader(engine, type: "Position", detail: run.date.formatted(date: .numeric, time: .omitted)) } }
+                    aiTableCell(width: 260, header: true) { Text("Comment / translation") }
+                }
+                ForEach(visibleAIQueries(in: monitor, engines: [engine], runs: runs)) { query in
+                    let cluster = clusterMetrics(query: query, monitor: monitor, engines: [engine], runs: runs)
+                    GridRow {
+                        aiTableCell(width: 300) { promptWithFolder(query, monitor: monitor) }
+                        aiTableCell(width: 72) { Text(cluster.shareOfVoice) }
+                        aiTableCell(width: 70) { Text(cluster.stability) }
+                        ForEach(runs) { run in
+                            let result = run.results.last { $0.queryID == query.id && $0.engine == engine }
+                            aiTableCell(width: 64) { resultCell(result: result, current: result?.positionInAnswer, previous: nil, siteURL: monitor.siteURL) }
+                        }
+                        aiTableCell(width: 260) { queryCommentCell(query) }
+                    }
+                }
+            }.font(.caption).background(Color.white).overlay(Rectangle().stroke(Color.gray.opacity(0.3), lineWidth: 0.5))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    @ViewBuilder private func aiTableCell<Content: View>(width: CGFloat, header: Bool = false, minHeight: CGFloat = 0, @ViewBuilder content: () -> Content) -> some View {
+        // A fixed row rhythm makes the prompt column and the numeric-result
+        // columns read as one table.  Without this, the folder badge made the
+        // first column taller than the cells to its right.
+        let cellHeight: CGFloat = header ? 40 : max(minHeight, 70)
+        if header {
+            content()
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.primary)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 7)
+                .frame(width: width, height: cellHeight, alignment: .topLeading)
+                .background(AITableHeaderBackdrop())
+                .overlay(Rectangle().stroke(Color.black.opacity(0.14), lineWidth: 0.7))
+                .clipped()
+        } else {
+            content()
+                .font(.caption)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .padding(7)
+                .frame(width: width, height: cellHeight, alignment: .topLeading)
+                .background(Color.white)
+                .overlay(Rectangle().stroke(Color(red: 0.18, green: 0.50, blue: 0.62).opacity(0.34), lineWidth: 0.65))
+                .clipped()
+        }
+    }
+
+    @ViewBuilder private func promptWithFolder(_ query: AISearchQuery, monitor: AISearchProject, expanded: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(query.phrase)
+                .lineLimit(expanded ? 3 : 2)
+                .multilineTextAlignment(.leading)
+                .help(query.phrase)
+            if projectAIShowPromptComments,
+               !query.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(query.comment)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(expanded ? 3 : 2)
+                    .multilineTextAlignment(.leading)
+            }
+            Spacer(minLength: expanded ? 5 : 0)
+            let folderName = monitor.folders.first { $0.id == query.folderID }?.name ?? "Ungrouped"
+            let folderTint = aiFolderTint(folderName)
+            HStack(spacing: 4) {
+                Image(systemName: "folder.fill")
+                Text(folderName)
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(folderTint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(folderTint.opacity(0.13))
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(folderTint.opacity(0.42), lineWidth: 0.7))
+            .lineLimit(1)
+        }
+    }
+
+    private func aiFolderTint(_ name: String) -> Color {
+        let palette: [Color] = [.indigo, .teal, .orange, .purple, .pink, .blue, .green]
+        let sum = name.unicodeScalars.reduce(0) { $0 + Int($1.value) }
+        return palette[sum % palette.count]
+    }
+
+    @ViewBuilder private func queryCommentCell(_ query: AISearchQuery) -> some View {
+        if query.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Text("—").foregroundStyle(.secondary)
+        } else {
+            Text(query.comment)
+                .multilineTextAlignment(.leading)
+                .lineLimit(3)
+                .help(query.comment)
+        }
+    }
+
+    private func sourceURLs(for queryID: UUID, in results: [AISearchResult], engines: [AISearchEngine]) -> [URL] {
+        let allowed = Set(engines)
+        let candidates = results
+            .filter { $0.queryID == queryID && allowed.contains($0.engine) }
+            .flatMap { $0.resultURLs + $0.rightSideSources }
+        var seenHosts = Set<String>()
+        return candidates.compactMap { raw -> URL? in
+            let normalized = raw.hasPrefix("http://") || raw.hasPrefix("https://") ? raw : "https://\(raw)"
+            guard let url = URL(string: normalized), let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+            return seenHosts.insert(host).inserted ? url : nil
+        }
+    }
+
+    private func sourceURLs(in result: AISearchResult) -> [URL] {
+        var seenHosts = Set<String>()
+        return (result.resultURLs + result.rightSideSources).compactMap { raw -> URL? in
+            let normalized = raw.hasPrefix("http://") || raw.hasPrefix("https://") ? raw : "https://\(raw)"
+            guard let url = URL(string: normalized), let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+            return seenHosts.insert(host).inserted ? url : nil
+        }
+    }
+
+    @ViewBuilder private func sourceChip(_ url: URL) -> some View {
+        let host = url.host?.replacingOccurrences(of: "www.", with: "") ?? url.absoluteString
+        Link(destination: url) {
+            HStack(spacing: 4) {
+                AsyncImage(url: URL(string: "https://www.google.com/s2/favicons?domain=\(host)&sz=32")) { phase in
+                    if case .success(let image) = phase {
+                        image.resizable().scaledToFit()
+                    } else {
+                        Image(systemName: "globe").foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: 14, height: 14)
+                Text(host).lineLimit(1)
+            }
+            .padding(.horizontal, 7).padding(.vertical, 4)
+            .background(Color.gray.opacity(0.10))
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+        .help("Открыть источник: \(url.absoluteString)")
+    }
+    @ViewBuilder private func snapshotPreview(_ result: AISearchResult?) -> some View {
+        if let result {
+            VStack(alignment: .leading, spacing: 5) {
+                Button { selectedAIResult = result } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(result.answerText.isEmpty ? (result.error.isEmpty ? "Пустая страница или ответ не распознан." : result.error) : result.answerText)
+                            .lineLimit(3).multilineTextAlignment(.leading)
+                        Text("Read more").font(.caption2.weight(.semibold)).foregroundStyle(.blue)
+                    }.foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
+                .help("Открыть полный сохранённый ответ")
+                let sources = sourceURLs(in: result)
+                if !sources.isEmpty {
+                    AISearchFlowLayout(spacing: 4) {
+                        ForEach(Array(sources.prefix(6)), id: \.absoluteString) { source in sourceChip(source) }
+                    }
+                }
+            }
+        } else {
+            Text("Нет сохранённого результата").foregroundStyle(.secondary)
+        }
+    }
+    private func clusterMetrics(query: AISearchQuery, monitor: AISearchProject, engines: [AISearchEngine], runs: [AISearchRun]) -> (shareOfVoice: String, stability: String) {
+        let siblings = monitor.queries.filter { $0.folderID == query.folderID }
+        let snapshots = runs.map { run in siblings.flatMap { item in engines.compactMap { engine in run.results.last { $0.queryID == item.id && $0.engine == engine } } } }.filter { !$0.isEmpty }
+        let results = snapshots.flatMap { $0 }
+        guard !results.isEmpty else { return ("—", "—") }
+        let presence = results.filter { $0.brandMention || $0.brandLink }.count
+        let sov = Double(presence) / Double(results.count) * 100
+        let stableSnapshots = snapshots.filter { snapshot in snapshot.contains { $0.brandMention || $0.brandLink } }.count
+        let stability = Double(stableSnapshots) / Double(snapshots.count) * 100
+        return ("\(sov.formatted(.number.precision(.fractionLength(0...2))))%", "\(stability.formatted(.number.precision(.fractionLength(0...2))))%")
+    }
+    @ViewBuilder private func positionWithDelta(current: Int?, previous: Int?) -> some View {
+        HStack(spacing: 3) {
+            Text(current.map(String.init) ?? "—")
+            if let current, let previous, current != previous {
+                let change = previous - current
+                Text("(\(change > 0 ? "+" : "")\(change))")
+                    .foregroundStyle(change > 0 ? .green : .red)
+            }
+        }
+    }
+    @ViewBuilder private func resultCell(result: AISearchResult?, current: Int?, previous: Int?, siteURL: String) -> some View {
+        if let result {
+            HStack(spacing: 5) {
+                Button { selectedAIResult = result } label: {
+                    positionWithDelta(current: current, previous: previous).foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
+                .help("Открыть сохранённый ответ AI")
+                if let url = projectLink(in: result, forSiteURL: siteURL) {
+                    Link(destination: url) { Image(systemName: "arrow.up.right.square") }
+                        .help("Открыть найденную ссылку")
+                }
+            }
+        } else {
+            Text("—").foregroundStyle(.secondary)
+        }
+    }
+    @ViewBuilder private func aiMetricHeader(_ engine: AISearchEngine, type: String, detail: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            AIProviderIcon(engine: engine, size: 16)
+            Text(detail.map { "\(type)\n\($0)" } ?? type)
+                .lineLimit(2)
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .help("\(engine.shortTitle) · \(type)")
+    }
+
+    @ViewBuilder private func mentionCell(result: AISearchResult?) -> some View {
+        if let result, result.brandMention {
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+                .accessibilityLabel("Найдено")
+                .help("Открыть сохранённый ответ AI")
+                .onTapGesture { selectedAIResult = result }
+        } else {
+            Text("—").foregroundStyle(.secondary)
+        }
+    }
+    @ViewBuilder private func citationCell(result: AISearchResult?) -> some View {
+        if let result, result.brandLink {
+            Label("Есть", systemImage: "link")
+                .foregroundStyle(.green)
+                .onTapGesture { selectedAIResult = result }
+        } else {
+            Text("—").foregroundStyle(.secondary)
+        }
+    }
+    /// These columns are deliberately opt-in: the compact table retains its
+    /// ordinary position/mention layout until the user enables hidden data.
+    private var hiddenMetricTitles: [String] { ["Rewrite", "Competitors named", "Cited sources", "Model", "Maps", "Снэпшот"] }
+    private func hiddenMetricWidth(_ title: String) -> CGFloat {
+        switch title {
+        case "Rewrite", "Fan-out": return 220
+        case "Снэпшот": return 340
+        default: return 150
+        }
+    }
+    private func supportsHiddenMetrics(_ engine: AISearchEngine) -> Bool { engine == .chatGPT || engine == .alice }
+    private func hiddenMetricValue(_ title: String, metrics: AISearchHiddenMetrics) -> String {
+        switch title {
+        case "Competitors named": return "\(metrics.linkedDomains.count) (\(metrics.linkedDomains.joined(separator: ", ")))"
+        case "Cited sources": return "\(metrics.citedDomains.count) (\(metrics.citedDomains.joined(separator: ", ")))"
+        case "Rewrite": return rewriteKeyPhrase(metrics.rewrittenQuery)
+        case "Fan-out": return metrics.queryFanOut.isEmpty ? "—" : metrics.queryFanOut.joined(separator: "\n")
+        case "Model": return metrics.modelSlugs.isEmpty ? "—" : metrics.modelSlugs.joined(separator: ", ")
+        case "Снэпшот": return ""
+        default: return metrics.mapSearchQueries.isEmpty ? "—" : metrics.mapSearchQueries.joined(separator: " | ")
+        }
+    }
+    private func rewriteKeyPhrase(_ source: String) -> String {
+        var value = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return "—" }
+        // The transport can include labels such as "Да: …" or an
+        // "original → rewritten" pair.  A table cell needs only the actual
+        // rewritten search phrase, not the explanation around it.
+        if let arrowPart = value.split(separator: "→", maxSplits: 1).last, value.contains("→") {
+            value = String(arrowPart).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let colon = value.firstIndex(of: ":") {
+            let label = value[..<colon].lowercased()
+            if label.contains("да") || label.contains("yes") || label.contains("rewrite") || label.contains("переформ") {
+                value = String(value[value.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        let firstLine = value.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return firstLine.isEmpty ? "—" : firstLine
+    }
+    @ViewBuilder private func hiddenMetricCell(_ title: String, result: AISearchResult?) -> some View {
+        if title == "Снэпшот" {
+            snapshotPreview(result)
+        } else {
+            let metrics = result?.hiddenMetrics ?? .init()
+            let value = hiddenMetricValue(title, metrics: metrics)
+            if let result {
+                Button { selectedAIResult = result } label: {
+                    Text(value.isEmpty ? "—" : value)
+                        .lineLimit(title == "Fan-out" ? nil : 2)
+                        .multilineTextAlignment(.leading)
+                        .foregroundStyle(.primary)
+                }
+                    .buttonStyle(.plain).help("Открыть полный сохранённый ответ и данные AI")
+            } else { Text("—").foregroundStyle(.secondary) }
+        }
+    }
+    private func projectLink(in result: AISearchResult, forSiteURL siteURL: String) -> URL? {
+        let raw = siteURL.hasPrefix("http") ? siteURL : "https://\(siteURL)"
+        guard let projectHost = URL(string: raw)?.host?.lowercased().replacingOccurrences(of: "www.", with: "") else { return nil }
+        return result.resultURLs.compactMap(URL.init(string:)).first { candidate in
+            guard let host = candidate.host?.lowercased().replacingOccurrences(of: "www.", with: "") else { return false }
+            return host == projectHost || host.hasSuffix(".\(projectHost)")
+        }
+    }
+    private func fanOutExportRows(for monitor: AISearchProject) -> [[String]] {
+        struct Aggregate {
+            var phrase: String
+            var occurrences = 0
+            var sourcePrompts = Set<String>()
+            var engines = Set<String>()
+            var firstSeen = Date.distantFuture
+            var lastSeen = Date.distantPast
+        }
+        func normalized(_ value: String) -> String {
+            value.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        }
+        let tracked = Set(monitor.queries.map { normalized($0.phrase) })
+        var aggregates: [String: Aggregate] = [:]
+        for run in aiProjects.runs[monitor.id] ?? [] {
+            for result in run.results {
+                for rawPhrase in result.hiddenMetrics.queryFanOut {
+                    let phrase = rawPhrase.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let key = normalized(phrase)
+                    guard !key.isEmpty else { continue }
+                    var item = aggregates[key] ?? Aggregate(phrase: phrase)
+                    item.occurrences += 1
+                    item.sourcePrompts.insert(result.query)
+                    item.engines.insert(result.engine.shortTitle)
+                    item.firstSeen = min(item.firstSeen, run.date)
+                    item.lastSeen = max(item.lastSeen, run.date)
+                    aggregates[key] = item
+                }
+            }
+        }
+        return aggregates.values
+            .sorted { lhs, rhs in
+                lhs.occurrences == rhs.occurrences
+                    ? lhs.phrase.localizedCaseInsensitiveCompare(rhs.phrase) == .orderedAscending
+                    : lhs.occurrences > rhs.occurrences
+            }
+            .map { item in
+                [
+                    item.phrase,
+                    String(item.occurrences),
+                    item.sourcePrompts.sorted().joined(separator: " | "),
+                    item.engines.sorted().joined(separator: ", "),
+                    item.firstSeen.formatted(date: .numeric, time: .shortened),
+                    item.lastSeen.formatted(date: .numeric, time: .shortened),
+                    tracked.contains(normalized(item.phrase)) ? "Yes" : "No"
+                ]
+            }
+    }
+    private func aiAnswerSheet(_ result: AISearchResult) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Ответ AI").font(.title3.weight(.semibold))
+                    Text("\(result.engine.shortTitle) · \(result.capturedAt.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Закрыть") { selectedAIResult = nil }
+            }
+            GroupBox("Промт") { Text(result.query).textSelection(.enabled) }
+            HStack(spacing: 14) {
+                Text("Позиция: \(result.positionInAnswer.map(String.init) ?? "—")")
+                Text(result.brandMention ? "Есть упоминание" : "Нет упоминания")
+                Text(result.brandLink ? "Есть ссылка" : "Нет ссылки")
+                if !result.screenshotPath.isEmpty { Button("Скриншот") { NSWorkspace.shared.open(URL(fileURLWithPath: result.screenshotPath)) }.buttonStyle(.link) }
+            }.font(.caption)
+            if !result.rightSideSources.isEmpty { GroupBox("Источники") { Text(result.rightSideSources.joined(separator: "\n")).font(.caption).textSelection(.enabled) } }
+            if !result.hiddenMetrics.retrievedURLs.isEmpty || !result.hiddenMetrics.queryFanOut.isEmpty || !result.hiddenMetrics.prepareRequests.isEmpty {
+                GroupBox("Скрытые данные AI") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !result.hiddenMetrics.retrievedURLs.isEmpty { Text("Search Retrieval: \(result.hiddenMetrics.retrievedURLs.count) URL · \(result.hiddenMetrics.retrievedDomains.joined(separator: ", "))") }
+                        if !result.hiddenMetrics.linkedDomains.isEmpty { Text("Brand Mentions: \(result.hiddenMetrics.linkedDomains.joined(separator: ", "))") }
+                        if !result.hiddenMetrics.citedDomains.isEmpty { Text("Brand Cited: \(result.hiddenMetrics.citedDomains.joined(separator: ", "))") }
+                        if !result.hiddenMetrics.rewrittenQuery.isEmpty { Text("Rewritten Query: \(result.hiddenMetrics.rewrittenQuery)") }
+                        if !result.hiddenMetrics.queryFanOut.isEmpty { Text("Query Fan-Out: \(result.hiddenMetrics.queryFanOut.joined(separator: " | "))") }
+                        if !result.hiddenMetrics.modelSlugs.isEmpty { Text("Model: \(result.hiddenMetrics.modelSlugs.joined(separator: ", "))") }
+                        if !result.hiddenMetrics.mapSearchQueries.isEmpty { Text("Maps: \(result.hiddenMetrics.mapSearchQueries.joined(separator: " | "))") }
+                        if !result.hiddenMetrics.prepareRequests.isEmpty {
+                            Text("ChatGPT prepare POST: \(result.hiddenMetrics.prepareRequests.count) captured").fontWeight(.semibold)
+                            DisclosureGroup("Показать сохранённые данные prepare") {
+                                ScrollView {
+                                    Text(result.hiddenMetrics.prepareRequests.joined(separator: "\n\n────────\n\n"))
+                                        .font(.system(.caption, design: .monospaced))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                }
+                                .frame(maxHeight: 180)
+                            }
+                        }
+                    }.font(.caption).textSelection(.enabled)
+                }
+            }
+            GroupBox("Сохранённый ответ") {
+                ScrollView { Text(result.answerText.isEmpty ? "Ответ не был получен." : result.answerText).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
+            }.frame(maxHeight: .infinity)
+            if !result.error.isEmpty { Text(result.error).font(.caption).foregroundStyle(.red) }
+        }
+        .padding(20)
+        .frame(minWidth: 620, idealWidth: 780, minHeight: 450, idealHeight: 650)
+    }
+    @ViewBuilder private func projectAIPrompts(_ project: SEOProject) -> some View {
+        if let monitor = aiProjects.project(forSiteURL: project.startURL) {
+            GroupBox("AI Settings · промты и кластеры") {
+                VStack(alignment: .leading, spacing: 7) {
+                    Grid(horizontalSpacing: 8, verticalSpacing: 6) {
+                        GridRow { Text("Варианты бренда").frame(width: 120, alignment: .leading); TextField("Через запятую", text: $projectAIAliases) }
+                        GridRow { Text("Язык / страна").frame(width: 120, alignment: .leading); TextField("ru", text: $projectAILanguage).frame(width: 70); TextField("RU", text: $projectAICountry).frame(width: 70); Text("Google hl / gl").font(.caption).foregroundStyle(.secondary) }
+                        GridRow { Text("Google UULE").frame(width: 120, alignment: .leading); TextField("Необязательная локация", text: $projectAIUULE) }
+                        GridRow { Text("Устройство").frame(width: 120, alignment: .leading); Picker("Устройство", selection: $projectAIDevice) { ForEach(AISearchDevice.allCases) { Text($0.rawValue).tag($0) } }.labelsHidden().frame(width: 120); Text("Прокси").frame(width: 55, alignment: .trailing); Picker("Прокси", selection: $projectAIProxyCountry) { ForEach(DecodoProxyCountry.all) { Text($0.name).tag($0.code) } }.labelsHidden().frame(width: 180) }
+                        GridRow { Text("GET-параметры").frame(width: 120, alignment: .leading); TextField("safe=active&num=10", text: $projectAIExtraParameters) }
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Системы мониторинга").font(.caption.weight(.semibold))
+                        AISearchFlowLayout(spacing: 7) {
+                            ForEach(AISearchEngine.neuroAnswerSystems) { projectAIEngineToggle($0) }
+                            ForEach(AISearchEngine.chatBotSystems) { projectAIEngineToggle($0) }
+                            projectAIEngineToggle(.google); projectAIEngineToggle(.yandex)
+                        }
+                    }
+                    HStack {
+                        Button("Сохранить настройки AI") { saveProjectAISettings(project: project, existing: monitor) }.buttonStyle(.bordered)
+                        Button(projectAIRunning ? "Start AI…" : "Start AI", systemImage: "play.fill") { startAI(monitor) }
+                            .buttonStyle(.borderedProminent).disabled(projectAIRunning || monitor.queries.isEmpty)
+                        Text("Настройки, позиции, история и журнал доступны в этом проекте.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Divider()
+                    HStack {
+                        Picker("Папка", selection: $projectAIPromptFolderID) {
+                            Text("Без папки").tag(UUID?.none)
+                            ForEach(monitor.folders) { folder in Text(folder.name).tag(Optional(folder.id)) }
+                        }.frame(width: 210)
+                        Text("\(monitor.queries.count) промтов").font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Text("Позиции и история — во вкладке AI Visibility").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let folderID = projectAIPromptFolderID,
+                       let folder = monitor.folders.first(where: { $0.id == folderID }) {
+                        HStack(spacing: 8) {
+                            Text("Комментарий к группе").font(.caption.weight(.semibold))
+                            TextField("Например: коммерческие запросы", text: folderCommentBinding(project: monitor, folderID: folder.id))
+                        }
+                    }
+                    HStack {
+                        TextField("Новая папка", text: $projectAINewFolderName).frame(width: 180)
+                        Button("Добавить папку") { addProjectAIFolder(to: monitor) }.disabled(projectAINewFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if let folderID = projectAIPromptFolderID {
+                            Button("Удалить папку", role: .destructive) { removeProjectAIFolder(folderID, from: monitor) }
+                        }
+                    }
+                    HStack(alignment: .top, spacing: 8) {
+                        TextEditor(text: $projectAIPromptBatch).font(.caption.monospaced())
+                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(.quaternary)).frame(height: 62)
+                        Button("Добавить") { addProjectAIPrompts(to: monitor) }
+                            .disabled(projectAIPromptBatch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button("Импорт CSV/TXT…", systemImage: "square.and.arrow.down") { projectAIPromptImporting = true }
+                    }
+                    Text("Вставьте или импортируйте список: один промт в строке; перевод/комментарий — после «;» или в следующей TSV/CSV-колонке.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Divider()
+                    if !projectAISelectedQueryIDs.isEmpty {
+                        HStack(spacing: 8) {
+                            Text("Выбрано: \(projectAISelectedQueryIDs.count)").font(.caption.weight(.semibold))
+                            Button("Удалить", role: .destructive) { removeSelectedAIPrompts(from: monitor) }
+                            Picker("Перенести в группу", selection: $projectAIMoveTargetFolderID) {
+                                Text("Без папки").tag(UUID?.none)
+                                ForEach(monitor.folders) { folder in Text(folder.name).tag(Optional(folder.id)) }
+                            }.frame(width: 210)
+                            Button("Перенести") { moveSelectedAIPrompts(from: monitor) }
+                            Spacer()
+                            Button("Снять выделение") { projectAISelectedQueryIDs.removeAll() }.buttonStyle(.link)
+                        }
+                    }
+                    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                        GridRow {
+                            Text("").frame(width: 20)
+                            Text("Кластер").font(.caption.weight(.semibold)).frame(width: 180, alignment: .leading)
+                            Text("Промт").font(.caption.weight(.semibold)).frame(maxWidth: .infinity, alignment: .leading)
+                            Text("Комментарий / перевод").font(.caption.weight(.semibold)).frame(width: 250, alignment: .leading)
+                        }
+                        ForEach(monitor.queries) { query in
+                            GridRow {
+                                Toggle("", isOn: Binding(get: { projectAISelectedQueryIDs.contains(query.id) }, set: { selected in
+                                    if selected { projectAISelectedQueryIDs.insert(query.id) } else { projectAISelectedQueryIDs.remove(query.id) }
+                                })).labelsHidden().toggleStyle(.checkbox).frame(width: 20)
+                                Text(monitor.folders.first { $0.id == query.folderID }?.name ?? "Без папки").font(.caption).frame(width: 180, alignment: .leading)
+                                Text(query.phrase).font(.caption).frame(maxWidth: .infinity, alignment: .leading).lineLimit(1).help(query.phrase)
+                                TextField("Комментарий или перевод", text: queryCommentBinding(project: monitor, queryID: query.id)).frame(width: 250)
+                            }
+                        }
+                    }
+                    projectAIExecutionLog(monitor)
+                }
+            }
+        } else {
+            GroupBox("AI Settings · промты и кластеры") {
+                HStack {
+                    Text("Для сайта будут созданы 4 стартовые папки и отдельная история позиций.").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Включить AI-мониторинг") {
+                        let monitor = aiProjects.enableForSEOProject(name: project.name, siteURL: project.startURL)
+                        projectAIPromptFolderID = monitor.folders.first?.id
+                    }.buttonStyle(.borderedProminent)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func projectAIExecutionLog(_ monitor: AISearchProject) -> some View {
+        let logRun = aiProjects.runs[monitor.id]?.first
+        let history = projectAIRunning ? projectAIEventLog : (logRun?.eventLog ?? [])
+        if !history.isEmpty {
+            Divider().padding(.top, 4)
+            GroupBox("Журнал AI-мониторинга") {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack {
+                        if projectAIRunning {
+                            Label("Текущий запуск", systemImage: "record.circle.fill").foregroundStyle(.orange)
+                        } else if let logRun {
+                            Text("Запуск: \(logRun.date.formatted(date: .abbreviated, time: .shortened))")
+                            let systems = logRun.engines.map(\.shortTitle).joined(separator: ", ")
+                            if !systems.isEmpty { Text("· \(systems)").foregroundStyle(.secondary).lineLimit(1) }
+                        }
+                        Spacer()
+                        if let path = logRun?.logFilePath, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+                            Button("Открыть файл") { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }.buttonStyle(.link)
+                            Button("Показать") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }.buttonStyle(.link)
+                        }
+                    }.font(.caption)
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(Array(history.enumerated()), id: \.offset) { _, entry in
+                                Text(entry).font(.caption.monospaced()).textSelection(.enabled)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(maxHeight: 145)
+                }
+            }
+        }
+    }
+    private func addProjectAIPrompts(to project: AISearchProject) {
+        let additions = parseProjectAIPrompts(projectAIPromptBatch, folderID: projectAIPromptFolderID)
+        guard !additions.isEmpty else { return }
+        var updated = project; updated.queries.append(contentsOf: additions)
+        aiProjects.update(updated)
+        projectAIPromptBatch = ""
+    }
+    private func parseProjectAIPrompts(_ text: String, folderID: UUID?) -> [AISearchQuery] {
+        text.components(separatedBy: .newlines).compactMap { line in
+            // A tab is the safest spreadsheet format; semicolon is retained
+            // for simple pasted lists and CSV exports used by the app already.
+            let parts = line.split(separator: line.contains("\t") ? "\t" : ";", maxSplits: 1, omittingEmptySubsequences: false)
+            let phrase = String(parts.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !phrase.isEmpty else { return nil }
+            let comment = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            return AISearchQuery(phrase: phrase, comment: comment, folderID: folderID)
+        }
+    }
+    private func importProjectAIPromptFile(_ result: Result<URL, Error>) {
+        guard case let .success(url) = result else { return }
+        let granted = url.startAccessingSecurityScopedResource()
+        defer { if granted { url.stopAccessingSecurityScopedResource() } }
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            projectAIStatus = "Не удалось прочитать файл с фразами."
+            return
+        }
+        guard let project = selected.flatMap({ aiProjects.project(forSiteURL: $0.startURL) }) else {
+            projectAIStatus = "Сначала включите AI Search для этого проекта."
+            return
+        }
+        let additions = parseProjectAIPrompts(text, folderID: projectAIPromptFolderID)
+        guard !additions.isEmpty else {
+            projectAIStatus = "В файле не найдены фразы."
+            return
+        }
+        var updated = project
+        updated.queries.append(contentsOf: additions)
+        aiProjects.update(updated)
+        projectAIStatus = "Импортировано фраз: \(additions.count)."
+    }
+    private func queryCommentBinding(project: AISearchProject, queryID: UUID) -> Binding<String> {
+        Binding(
+            get: { project.queries.first(where: { $0.id == queryID })?.comment ?? "" },
+            set: { value in
+                var updated = project
+                guard let index = updated.queries.firstIndex(where: { $0.id == queryID }) else { return }
+                updated.queries[index].comment = value
+                aiProjects.update(updated)
+            }
+        )
+    }
+    private func folderCommentBinding(project: AISearchProject, folderID: UUID) -> Binding<String> {
+        Binding(get: { project.folders.first(where: { $0.id == folderID })?.comment ?? "" }, set: { value in
+            var updated = project
+            guard let index = updated.folders.firstIndex(where: { $0.id == folderID }) else { return }
+            updated.folders[index].comment = value
+            aiProjects.update(updated)
+        })
+    }
+    private func removeSelectedAIPrompts(from project: AISearchProject) {
+        var updated = project
+        updated.queries.removeAll { projectAISelectedQueryIDs.contains($0.id) }
+        aiProjects.update(updated)
+        projectAISelectedQueryIDs.removeAll()
+    }
+    private func moveSelectedAIPrompts(from project: AISearchProject) {
+        guard !projectAISelectedQueryIDs.isEmpty else { return }
+        var updated = project
+        for index in updated.queries.indices where projectAISelectedQueryIDs.contains(updated.queries[index].id) {
+            updated.queries[index].folderID = projectAIMoveTargetFolderID
+        }
+        aiProjects.update(updated)
+        projectAISelectedQueryIDs.removeAll()
+    }
+    @ViewBuilder private func projectAIEngineToggle(_ engine: AISearchEngine) -> some View {
+        Toggle(isOn: Binding(get: { projectAIEngines.contains(engine) }, set: { enabled in
+            if enabled { projectAIEngines.insert(engine) } else { projectAIEngines.remove(engine) }
+        })) {
+            HStack(spacing: 5) {
+                AIProviderIcon(engine: engine)
+                Text(engine.shortTitle)
+            }
+        }
+        .toggleStyle(.checkbox)
+    }
+    private func saveProjectAISettings(project: SEOProject, existing: AISearchProject) {
+        var updated = existing
+        updated.name = project.name; updated.siteURL = project.startURL
+        updated.brandAliases = projectAIAliases.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        updated.engines = projectAIEngines; updated.language = projectAILanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.country = projectAICountry.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.uule = projectAIUULE.trimmingCharacters(in: .whitespacesAndNewlines); updated.device = projectAIDevice
+        updated.proxyCountryCode = projectAIProxyCountry; updated.extraGETParameters = projectAIExtraParameters.trimmingCharacters(in: .whitespacesAndNewlines)
+        aiProjects.update(updated)
+    }
+    private func startAI(_ project: AISearchProject) {
+        let partialRunID = UUID()
+        let startedAt = Date()
+        let logFilePath = AISearchRunLogFile.create(project: project, runID: partialRunID, startedAt: startedAt)?.path ?? ""
+        let initialEvent = timedAIEvent("Запуск поставлен в очередь.")
+        projectAIRunning = true
+        projectAIStatus = "Открываем Chrome и запускаем мониторинг…"
+        projectAIEventLog = [initialEvent]
+        AISearchRunLogFile.append(initialEvent, to: logFilePath)
+        projectAIPartialResults = []
+        projectAIRunID = partialRunID
+        projectAIRunDate = startedAt
+        Task {
+            var report = await AISearchPlaywrightRunner.run(project: project, onProgress: { message in
+                let event = "[\(Date().formatted(date: .omitted, time: .standard))] \(message)"
+                AISearchRunLogFile.append(event, to: logFilePath)
+                await MainActor.run {
+                    projectAIEventLog.append(event)
+                    projectAIStatus = message
+                }
+            }, onResult: { result in
+                let summary = "[\(Date().formatted(date: .omitted, time: .standard))] \(AISearchRunLogFile.resultSummary(result))"
+                AISearchRunLogFile.append(summary, to: logFilePath)
+                await MainActor.run {
+                    projectAIPartialResults.append(result)
+                    projectAIEventLog.append(summary)
+                    // Persist only every four completed checks. This keeps the
+                    // app responsive while preserving meaningful progress.
+                    if projectAIPartialResults.count.isMultiple(of: 4) {
+                        aiProjects.upsert(run: AISearchRun(id: partialRunID, date: startedAt, results: projectAIPartialResults, eventLog: projectAIEventLog, logFilePath: logFilePath, engines: project.engines.sorted { $0.shortTitle < $1.shortTitle }), projectID: project.id)
+                    }
+                }
+            })
+            await MainActor.run {
+                report.id = partialRunID
+                report.date = startedAt
+                report.eventLog = projectAIEventLog
+                report.logFilePath = logFilePath
+                report.engines = project.engines.sorted { $0.shortTitle < $1.shortTitle }
+                if !report.error.isEmpty {
+                    let failure = timedAIEvent("Запуск остановлен: \(report.error)")
+                    projectAIEventLog.append(failure)
+                    AISearchRunLogFile.append(failure, to: logFilePath)
+                    report.eventLog = projectAIEventLog
+                }
+                aiProjects.upsert(run: report, projectID: project.id)
+                projectAIVisibilityRunID = partialRunID
+                projectAIRunning = false
+                projectAIStatus = report.error.isEmpty ? "AI мониторинг завершён" : report.error
+            }
+        }
+    }
+    private func timedAIEvent(_ event: String) -> String {
+        "[\(Date().formatted(date: .omitted, time: .standard))] \(event)"
+    }
+    private func addProjectAIFolder(to project: AISearchProject) {
+        let name = projectAINewFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        var updated = project; let folder = AISearchQueryFolder(name: name); updated.folders.append(folder)
+        aiProjects.update(updated); projectAIPromptFolderID = folder.id; projectAINewFolderName = ""
+    }
+    private func removeProjectAIFolder(_ folderID: UUID, from project: AISearchProject) {
+        var updated = project; updated.folders.removeAll { $0.id == folderID }
+        for index in updated.queries.indices where updated.queries[index].folderID == folderID { updated.queries[index].folderID = nil }
+        aiProjects.update(updated); projectAIPromptFolderID = nil
     }
     private func saveAuditToken(for project: SEOProject) {
         do {
@@ -491,12 +1805,48 @@ struct ProjectJournalView: View {
                 return summary.traffic.map(extract) ?? "—"
             })
         }
-        let propertyMetrics = Array(Set(runs.flatMap { $0.searchConsole?.propertyReports?.metrics ?? [] }))
+        // A project journal is a historical summary, not a second Overview.
+        // Keep only property-wide scalar figures here. Page, country and device
+        // breakdowns can contain dozens of rows and belong exclusively in
+        // Overview, where they are actionable and can be explored safely.
+        let projectAggregateGroups: Set<String> = [
+            "Crawl stats",
+            "Performance insights · 28 days",
+            "Search analytics · 28 days",
+            "AI search · 28 days"
+        ]
+        let allPropertyMetrics = runs.flatMap {
+            $0.searchConsole?.propertyReports?.isCurrent == true ? ($0.searchConsole?.propertyReports?.metrics ?? []) : []
+        }
+        let hasPropertyReports = !allPropertyMetrics.isEmpty
+        let propertyMetrics = Array(Set(allPropertyMetrics
+            .filter { projectAggregateGroups.contains($0.group) }))
             .sorted { ($0.group, $0.label) < ($1.group, $1.label) }
-        let propertyRows = propertyMetrics.map { metric in
+        var propertyRows = propertyMetrics.map { metric in
             JournalRow(label: "\(metric.group) · \(metric.label)") { run in
-                run.searchConsole?.propertyReports?.metrics.first { $0.group == metric.group && $0.label == metric.label }?.value ?? "—"
+                guard run.searchConsole?.propertyReports?.isCurrent == true else { return "—" }
+                return run.searchConsole?.propertyReports?.metrics.first { $0.group == metric.group && $0.label == metric.label }?.value ?? "—"
             }
+        }
+        if hasPropertyReports {
+            // Counts are useful trend indicators in a project, without leaking a
+            // long list of individual URLs into its journal.
+            propertyRows.append(JournalRow(label: "AI search · pages with impressions") { run in
+                guard run.searchConsole?.propertyReports?.isCurrent == true else { return "—" }
+                return String(run.searchConsole?.propertyReports?.metrics.filter { $0.group == "AI search · page" }.count ?? 0)
+            })
+            propertyRows.append(JournalRow(label: "AI search · countries captured") { run in
+                guard run.searchConsole?.propertyReports?.isCurrent == true else { return "—" }
+                return String(run.searchConsole?.propertyReports?.metrics.filter {
+                    $0.group == "AI search · country" && !$0.label.localizedCaseInsensitiveContains("http")
+                }.count ?? 0)
+            })
+            propertyRows.append(JournalRow(label: "AI search · devices captured") { run in
+                guard run.searchConsole?.propertyReports?.isCurrent == true else { return "—" }
+                return String(run.searchConsole?.propertyReports?.metrics.filter {
+                    $0.group == "AI search · device" && ["desktop", "mobile", "tablet", "десктоп", "мобильные", "планшеты"].contains($0.label.lowercased())
+                }.count ?? 0)
+            })
         }
         var backlinkRows: [JournalRow] = []
         if runs.contains(where: { $0.backlinks != nil }) {
@@ -554,7 +1904,7 @@ struct ProjectJournalView: View {
         sections.append(JournalSection(title: "Google Search Console API", subtitle: "URL Inspection and Search Analytics API data.", rows: apiRows))
         sections.append(JournalSection(title: "Live Chrome Parsing GSC", subtitle: "Property-wide reports read from the signed-in Chrome profile.", rows: liveChromeRows))
         if !propertyRows.isEmpty {
-            sections.append(JournalSection(title: "Live Chrome Parsing GSC · Crawl & performance", subtitle: "Crawl stats, Performance Insights, Search Analytics and AI search; 28-day scope where Google provides it.", rows: propertyRows))
+            sections.append(JournalSection(title: "Live Chrome Parsing GSC · Aggregates", subtitle: "Only property-wide totals for crawl, performance and AI Search. Individual pages, countries and devices are shown in Overview.", rows: propertyRows))
         }
         if runs.contains(where: { $0.aiSearch != nil }) {
             let aiMetrics: [(String, (JournalAISearchMetrics) -> Int)] = [
@@ -585,8 +1935,11 @@ struct ContentView: View {
     @State private var tab = 0
     @State private var showSettings = false
     @State private var showScenarios = false
+    @AppStorage("seo-text-analysis-enabled") private var seoTextAnalysisEnabled = false
     @StateObject private var scenarios = ScenarioStore()
     @StateObject private var projectJournal = ProjectJournalStore.shared
+    @StateObject private var aiSearchProjects = AISearchProjectStore.shared
+    @StateObject private var seoTextAnalyses = SEOTextAnalysisStore.shared
     var body: some View {
         VStack(spacing: 0) {
             controlBar
@@ -597,8 +1950,12 @@ struct ContentView: View {
                 URLsView(model: model).tabItem { Label("URLs", systemImage: "list.bullet.rectangle") }.tag(2)
                 BacklinksView(model: model).tabItem { Label("Backlinks", systemImage: "link") }.tag(3)
                 AuditView(model: model).tabItem { Label("Audit", systemImage: "checklist") }.tag(4)
-                ProjectJournalView(model: model, journal: projectJournal, embedded: true)
-                    .tabItem { Label("Projects", systemImage: "folder.badge.gearshape") }.tag(5)
+                ProjectJournalView(model: model, journal: projectJournal, aiProjects: aiSearchProjects, embedded: true)
+                    .tabItem { Label("Projects AI + Memory", systemImage: "folder.badge.gearshape") }.tag(5)
+                if seoTextAnalysisEnabled {
+                    SEOTextAnalysisView(store: seoTextAnalyses)
+                        .tabItem { Label("SEO TXT", systemImage: "text.book.closed") }.tag(7)
+                }
             }.padding(.horizontal, 12).padding(.top, 8)
             statusBar
         }
@@ -663,7 +2020,6 @@ struct ContentView: View {
                 Button { model.stop() } label: { Label("Stop", systemImage: "stop.fill") }.disabled(model.state != .crawling && model.state != .paused)
                 Button { model.clear() } label: { Label("Clear", systemImage: "trash") }
                 Button { showScenarios = true } label: { Label("Scenarios", systemImage: "rectangle.3.group") }
-                Button { tab = 5 } label: { Label("Projects", systemImage: "folder.badge.gearshape") }
                 Menu { ForEach(ExportScope.allCases) { scope in Button(scope.rawValue) { model.export(scope) } } } label: { Label("Export", systemImage: "square.and.arrow.up") }
                 Button { showSettings = true } label: { Image(systemName: "gearshape") }.help("Crawl settings")
             }
@@ -793,14 +2149,19 @@ struct OverviewView: View {
                         Text(item.valueText == nil ? (item.denominator == 0 ? "0%" : String(format: "%.2f%%", Double(item.count) / Double(item.denominator) * 100)) : "").monospacedDigit().frame(width: 100, alignment: .trailing)
                     }
                     .contentShape(Rectangle())
-                    .onTapGesture { model.selectOverview(item) }
+                    .onTapGesture { model.selectOverview(item, section: entry.section) }
                 }
             }
             .listStyle(.inset(alternatesRowBackgrounds: true))
         }
     }
-    private struct Entry: Identifiable { let item: OverviewItem; let level: Int; var id: UUID { item.id } }
-    private func flatten(_ items: [OverviewItem], level: Int = 0) -> [Entry] { items.flatMap { [Entry(item: $0, level: level)] + flatten($0.children, level: level + 1) } }
+    private struct Entry: Identifiable { let item: OverviewItem; let level: Int; let section: String?; var id: UUID { item.id } }
+    private func flatten(_ items: [OverviewItem], level: Int = 0, section: String? = nil) -> [Entry] {
+        items.flatMap { item in
+            let currentSection = level == 0 ? item.name : section
+            return [Entry(item: item, level: level, section: currentSection)] + flatten(item.children, level: level + 1, section: currentSection)
+        }
+    }
 }
 
 struct AffectedURLsView: View {
@@ -825,7 +2186,7 @@ struct AffectedURLsView: View {
                 Text("\(model.overviewSelectionImageItems.count) image URL\(model.overviewSelectionImageItems.count == 1 ? "" : "s")").font(.caption).foregroundStyle(.secondary)
                 AffectedImageList(items: model.overviewSelectionImageItems, exportName: "\(metric.replacingOccurrences(of: "/", with: "-"))-Images", site: model.startText)
             } else if !model.overviewSelectionExternalURLs.isEmpty {
-                Text("\(model.overviewSelectionExternalURLs.count) URL\(model.overviewSelectionExternalURLs.count == 1 ? "" : "s") reported by Google Search Console")
+                Text("\(model.overviewSelectionExternalURLs.count) URL\(model.overviewSelectionExternalURLs.count == 1 ? "" : "s") supplied by the selected report")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 GSCReportedURLList(urls: model.overviewSelectionExternalURLs, crawled: model.records, exportName: "\(metric.replacingOccurrences(of: "/", with: "-"))-GSC-URLs", site: model.startText)
@@ -838,7 +2199,7 @@ struct AffectedURLsView: View {
                         description: Text("Google supplied the category total but did not provide individual URLs in this report. The existing crawl data is not replaced.")
                     )
                 } else {
-                    AffectedCrawlRecordList(records: records, allRecords: model.records, metric: metric, exportName: "\(metric.replacingOccurrences(of: "/", with: "-"))-URLs", site: model.startText)
+                    AffectedCrawlRecordList(records: records, allRecords: model.records, metric: metric, overviewSection: model.overviewSelectionSection, exportName: "\(metric.replacingOccurrences(of: "/", with: "-"))-URLs", site: model.startText)
                     Button("Open filtered table in URLs") { showURLs() }.buttonStyle(.borderedProminent).frame(maxWidth: .infinity, alignment: .trailing)
                 }
             }
@@ -903,14 +2264,24 @@ private struct AffectedCrawlRecordList: View {
     let records: [CrawlRecord]
     let allRecords: [CrawlRecord]
     let metric: String
+    let overviewSection: String?
     let exportName: String
     let site: String
     @State private var selection = Set<CrawlRecord.ID>()
     @State private var expandedSources = Set<CrawlRecord.ID>()
 
-    private var selectedRecords: [CrawlRecord] { records.filter { selection.contains($0.id) } }
+    private var isH1Report: Bool { overviewSection == "H1" }
+    private var displayedRecords: [CrawlRecord] {
+        isH1Report ? records.sorted { lhs, rhs in
+            let comparison = lhs.h1.localizedCaseInsensitiveCompare(rhs.h1)
+            return comparison == .orderedSame ? lhs.url.absoluteString < rhs.url.absoluteString : comparison == .orderedAscending
+        } : records
+    }
+    private var selectedRecords: [CrawlRecord] { displayedRecords.filter { selection.contains($0.id) } }
     private var exportRows: [[String]] {
-        records.map { [$0.url.absoluteString, $0.statusText, $0.title, $0.displayPageType] }
+        displayedRecords.map { record in
+            [displayURL(for: record).absoluteString, redirectStatusText(for: record), record.title, record.h1, record.displayPageType]
+        }
     }
 
     /// Metadata and markup findings belong to the page shown in the first
@@ -935,6 +2306,34 @@ private struct AffectedCrawlRecordList: View {
 
     private var isDuplicateContentMetric: Bool {
         metric.localizedCaseInsensitiveContains("duplicate content")
+    }
+
+    private func displayURL(for record: CrawlRecord) -> URL {
+        isRedirectMetric ? (record.redirectSources.first ?? record.url) : record.url
+    }
+
+    private func redirectStatusText(for record: CrawlRecord) -> String {
+        guard isRedirectMetric else { return record.statusText }
+        var steps = record.redirectStatusCodes
+        if steps.isEmpty, record.hasRedirect || !record.redirectChain.isEmpty {
+            // Older saved runs did not retain individual redirect responses.
+            // Their URL chain still tells us how many hops occurred, so never
+            // collapse a double redirect back to a misleading final 200.
+            steps = Array(repeating: 301, count: max(1, record.redirectChain.count - 1))
+        }
+        if let final = record.statusCode { steps.append(final) }
+        return steps.isEmpty ? record.statusText : steps.map(String.init).joined(separator: " → ")
+    }
+
+    private func redirectDestinationText(for record: CrawlRecord) -> String {
+        let chain = record.redirectChain
+        if chain.count > 2 { return "Redirects to: \(chain.dropFirst().map(\.absoluteString).joined(separator: " → "))" }
+        return "Redirects to: \(record.url.absoluteString)"
+    }
+
+    private func startsH1Group(_ record: CrawlRecord) -> Bool {
+        guard isH1Report, let index = displayedRecords.firstIndex(where: { $0.id == record.id }) else { return false }
+        return index == 0 || displayedRecords[index - 1].h1 != record.h1
     }
 
     private func duplicatePages(for record: CrawlRecord) -> [URL] {
@@ -965,21 +2364,30 @@ private struct AffectedCrawlRecordList: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 7) {
-                Button("Select all") { selection = Set(records.map(\.id)) }.disabled(records.isEmpty)
-                Button("Copy selected") { URLListTransfer.copy(selectedRecords.map { $0.url.absoluteString }) }.disabled(selectedRecords.isEmpty)
-                Button("Copy all") { URLListTransfer.copy(records.map { $0.url.absoluteString }) }.disabled(records.isEmpty)
-                Button("Export all") { URLListTransfer.export(name: exportName, header: ["URL", "Status", "Title", "Page type"], rows: exportRows, site: site) }.disabled(records.isEmpty)
+                Button("Select all") { selection = Set(displayedRecords.map(\.id)) }.disabled(displayedRecords.isEmpty)
+                Button("Copy selected") { URLListTransfer.copy(selectedRecords.map { displayURL(for: $0).absoluteString }) }.disabled(selectedRecords.isEmpty)
+                Button("Copy all") { URLListTransfer.copy(displayedRecords.map { displayURL(for: $0).absoluteString }) }.disabled(displayedRecords.isEmpty)
+                Button("Export all") { URLListTransfer.export(name: exportName, header: ["URL", "Redirect / status", "Title", "H1", "Page type"], rows: exportRows, site: site) }.disabled(displayedRecords.isEmpty)
                 Spacer()
                 Text("\(selectedRecords.count) selected").font(.caption).foregroundStyle(.secondary)
             }
-            Table(records, selection: $selection) {
+            if isH1Report {
+                Text("Grouped by H1 — identical headings are adjacent.").font(.caption).foregroundStyle(.secondary)
+            }
+            Table(displayedRecords, selection: $selection) {
                 TableColumn("URL") { record in
                     let sources = sourcePages(for: record)
                     VStack(alignment: .leading, spacing: 4) {
+                        if startsH1Group(record) {
+                            Text(record.h1.isEmpty ? "H1 is missing" : "H1 group: \(record.h1)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.blue)
+                                .lineLimit(1)
+                        }
                         HStack {
-                            Text(record.url.absoluteString).lineLimit(1)
+                            Text(displayURL(for: record).absoluteString).lineLimit(1)
                             Spacer()
-                            URLActions(url: record.url)
+                            URLActions(url: displayURL(for: record))
                             if showsReferenceSources && !sources.isEmpty {
                                 Button {
                                     if expandedSources.contains(record.id) { expandedSources.remove(record.id) }
@@ -991,8 +2399,8 @@ private struct AffectedCrawlRecordList: View {
                                 .help(expandedSources.contains(record.id) ? "Hide pages where this URL is used" : "Show pages where this URL is used")
                             }
                         }
-                        if isRedirectMetric, let source = record.redirectSources.first {
-                            Text("Redirected URL: \(source.absoluteString) → \(record.url.absoluteString)")
+                        if isRedirectMetric, !record.redirectSources.isEmpty {
+                            Text(redirectDestinationText(for: record))
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                                 .lineLimit(2)
@@ -1022,8 +2430,9 @@ private struct AffectedCrawlRecordList: View {
                         }
                     }
                 }.width(min: 280, ideal: 500)
-                TableColumn("Status") { Text($0.statusText) }.width(60)
+                TableColumn(isRedirectMetric ? "Redirect chain" : "Status") { Text(redirectStatusText(for: $0)) }.width(isRedirectMetric ? 115 : 60)
                 TableColumn("Title") { Text($0.title).lineLimit(1) }.width(min: 120, ideal: 220)
+                TableColumn("H1") { Text($0.h1.isEmpty ? "—" : $0.h1).lineLimit(2) }.width(min: 160, ideal: 250)
                 TableColumn("Type") { Text($0.displayPageType).lineLimit(1) }.width(105)
             }
         }
@@ -1294,6 +2703,7 @@ struct BacklinksView: View {
     @State private var linkFilter = "All links"
     @State private var statusFilter = "Active"
     @State private var sourcePage = 0
+    @State private var ahrefsBackupLimit = 500
 
     /// Large link profiles are stored in full, but only one page is handed to
     /// SwiftUI at a time.  This avoids the AttributeGraph memory crash caused
@@ -1327,7 +2737,24 @@ struct BacklinksView: View {
             values[entry.key] = (priority.first { types.contains($0) } ?? .unknown).rawValue
         }
     }
-    private var dataForSEOStats: BacklinkSourceStats { BacklinkSourceStats.dataForSEO(model.backlinkSourceDetails) }
+    private func normalizedDomains(_ values: [String]) -> Set<String> {
+        Set(values.map(GSCBacklinkImportService.normalizedDomain).filter { !$0.isEmpty })
+    }
+    private var ahrefsDomains: Set<String> { normalizedDomains(model.ahrefsBacklinkImport?.domains ?? []) }
+    private var ubersuggestDomains: Set<String> { normalizedDomains(model.ubersuggestBacklinkImport?.domains ?? []) }
+    private var gscDomains: Set<String> { normalizedDomains(model.gscBacklinkImport?.donors.map(\.sourceDomain) ?? []) }
+    private var bingLinks: [BacklinkSourceDetail] { model.bingBacklinkImport?.links ?? [] }
+    private var bingDomains: Set<String> { normalizedDomains(bingLinks.map(\.sourceDomain)) }
+    private var ahrefsSpamDomains: Set<String> { normalizedDomains(model.ahrefsBacklinkImport?.spamDomains ?? []) }
+    private var ubersuggestSpamDomains: Set<String> { normalizedDomains(model.ubersuggestBacklinkImport?.spamDomains ?? []) }
+    private var ahrefsRatings: [String: Double] {
+        (model.ahrefsBacklinkImport?.domainRatings ?? [:]).reduce(into: [:]) { values, entry in
+            let domain = GSCBacklinkImportService.normalizedDomain(entry.key)
+            guard !domain.isEmpty else { return }
+            values[domain] = max(values[domain] ?? 0, entry.value)
+        }
+    }
+    private var dataForSEOStats: BacklinkSourceStats { model.dataForSEOSourceStats }
     private var ahrefsStats: BacklinkSourceStats {
         model.ahrefsSourceStats.donors > 0
             ? model.ahrefsSourceStats
@@ -1343,6 +2770,10 @@ struct BacklinksView: View {
         return model.gscSourceStats.donors > 0
             ? model.gscSourceStats
             : BacklinkSourceStats.domains(donors.map(\.sourceDomain), links: donors.reduce(0) { $0 + max(1, $1.links) })
+    }
+    private var bingStats: BacklinkSourceStats {
+        let links = model.bingBacklinkImport?.links ?? []
+        return BacklinkSourceStats.domains(links.map(\.sourceDomain), links: links.count)
     }
 
     private var sources: [BacklinkSourceDetail] {
@@ -1494,8 +2925,14 @@ struct BacklinksView: View {
                 }
                 .disabled(crawlIsActive || model.backlinkDrilldownRunning || model.gscChromeLinkSyncRunning)
                 .help("Exports the Google Search Console Links report through the local ShareSpider Chrome profile, then imports it as a separate comparison dataset.")
-                Button(model.ahrefsComparisonRunning ? "Loading Ahrefs…" : "Load Ahrefs data") {
-                    model.loadAhrefsReferringDomains()
+                Picker("Лимит ссылок Ahrefs", selection: $ahrefsBackupLimit) {
+                    Text("500").tag(500); Text("1 000").tag(1_000); Text("5 000").tag(5_000); Text("10 000").tag(10_000)
+                }
+                .labelsHidden()
+                .frame(width: 95)
+                .help("Максимальное число отдельных ссылок Ahrefs для сохранения в этой копии.")
+                Button(model.ahrefsComparisonRunning ? "Загружаем Ahrefs…" : "Сохранить ссылки Ahrefs") {
+                    model.loadAhrefsReferringDomains(limit: ahrefsBackupLimit)
                 }
                 .buttonStyle(.bordered)
                 .disabled(crawlIsActive || model.ahrefsComparisonRunning)
@@ -1504,6 +2941,11 @@ struct BacklinksView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(crawlIsActive || model.ubersuggestComparisonRunning)
+                Button(model.bingComparisonRunning ? "Loading Bing…" : "Load Bing Webmaster links") {
+                    model.loadBingBacklinks()
+                }
+                .buttonStyle(.bordered)
+                .disabled(crawlIsActive || model.bingComparisonRunning)
             }
 
             if crawlIsActive {
@@ -1512,12 +2954,17 @@ struct BacklinksView: View {
                     .foregroundStyle(.secondary)
             }
 
+            AhrefsRawBackupPanel(report: model.ahrefsBacklinkImport, running: model.ahrefsComparisonRunning, limit: ahrefsBackupLimit) {
+                model.loadAhrefsReferringDomains(limit: ahrefsBackupLimit)
+            }
+
             GroupBox("Backlink-source progress") {
                 VStack(alignment: .leading, spacing: 9) {
                     BacklinkSourceProgressRow(title: "DataForSEO", completed: model.backlinkProgress, total: model.backlinkTotal, message: model.dataForSEOProfileMessage, tint: .purple, isRunning: model.backlinkDrilldownRunning, stats: dataForSEOStats, history: model.backlinkHistory, isClassifying: model.dataForSEOProfileClassifying)
                     BacklinkSourceProgressRow(title: "Ahrefs", completed: model.ahrefsComparisonProgress, total: model.ahrefsComparisonTotal, message: model.ahrefsComparisonMessage, tint: .orange, isRunning: model.ahrefsComparisonRunning || model.ahrefsProfileClassifying, stats: ahrefsStats, isClassifying: model.ahrefsProfileClassifying, isDomainLevel: true)
                     BacklinkSourceProgressRow(title: "Ubersuggest", completed: model.ubersuggestComparisonProgress, total: model.ubersuggestComparisonTotal, message: model.ubersuggestComparisonMessage, tint: .green, isRunning: model.ubersuggestComparisonRunning || model.ubersuggestProfileClassifying, stats: ubersuggestStats, isClassifying: model.ubersuggestProfileClassifying, isDomainLevel: true)
                     BacklinkSourceProgressRow(title: "Google Search Console · Links", completed: model.gscBacklinkProgress, total: model.gscBacklinkTotal, message: model.gscBacklinkStage, tint: .blue, isRunning: model.gscChromeLinkSyncRunning || model.gscProfileClassifying, stats: gscStats, isClassifying: model.gscProfileClassifying, isDomainLevel: true)
+                    BacklinkSourceProgressRow(title: "Bing Webmaster · Links", completed: model.bingComparisonProgress, total: model.bingComparisonTotal, message: model.bingComparisonMessage, tint: .teal, isRunning: model.bingComparisonRunning, stats: bingStats, isDomainLevel: false)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -1533,16 +2980,17 @@ struct BacklinksView: View {
                         dataForSEORanks: [:],
                         dataForSEOTypes: [:],
                         backlinkDetails: [],
-                        ahrefs: Set(model.ahrefsBacklinkImport?.domains ?? []),
-                        ahrefsRatings: model.ahrefsBacklinkImport?.domainRatings ?? [:],
-                        ahrefsSpamDomains: Set(model.ahrefsBacklinkImport?.spamDomains ?? []),
-                        ubersuggest: Set(model.ubersuggestBacklinkImport?.domains ?? []),
-                        ubersuggestSpamDomains: Set(model.ubersuggestBacklinkImport?.spamDomains ?? []),
-                        searchConsole: Set(model.gscBacklinkImport?.donors.map(\.sourceDomain) ?? []),
+                        ahrefs: ahrefsDomains,
+                        ahrefsRatings: ahrefsRatings,
+                        ahrefsSpamDomains: ahrefsSpamDomains,
+                        ubersuggest: ubersuggestDomains,
+                        ubersuggestSpamDomains: ubersuggestSpamDomains,
+                        searchConsole: gscDomains,
                         searchConsoleDetails: model.gscBacklinkImport?.donors ?? [],
+                        bingDetails: bingLinks,
                         site: model.startText,
                         loadDataForSEO: model.loadBacklinkSourceAnalysis,
-                        loadAhrefs: model.loadAhrefsReferringDomains,
+                        loadAhrefs: { model.loadAhrefsReferringDomains() },
                         loadUbersuggest: model.loadUbersuggestReferringDomains,
                         loadSearchConsole: model.syncGSCBacklinksThroughChrome,
                         dataForSEORunning: model.backlinkDrilldownRunning,
@@ -1601,16 +3049,17 @@ struct BacklinksView: View {
                 dataForSEORanks: activeDataForSEORanks,
                 dataForSEOTypes: activeDataForSEOTypes,
                 backlinkDetails: model.backlinkSourceDetails,
-                ahrefs: Set(model.ahrefsBacklinkImport?.domains ?? []),
-                ahrefsRatings: model.ahrefsBacklinkImport?.domainRatings ?? [:],
-                ahrefsSpamDomains: Set(model.ahrefsBacklinkImport?.spamDomains ?? []),
-                ubersuggest: Set(model.ubersuggestBacklinkImport?.domains ?? []),
-                ubersuggestSpamDomains: Set(model.ubersuggestBacklinkImport?.spamDomains ?? []),
-                searchConsole: Set(model.gscBacklinkImport?.donors.map(\.sourceDomain) ?? []),
+                ahrefs: ahrefsDomains,
+                ahrefsRatings: ahrefsRatings,
+                ahrefsSpamDomains: ahrefsSpamDomains,
+                ubersuggest: ubersuggestDomains,
+                ubersuggestSpamDomains: ubersuggestSpamDomains,
+                searchConsole: gscDomains,
                 searchConsoleDetails: model.gscBacklinkImport?.donors ?? [],
+                bingDetails: bingLinks,
                 site: model.startText,
                 loadDataForSEO: model.loadBacklinkSourceAnalysis,
-                loadAhrefs: model.loadAhrefsReferringDomains,
+                loadAhrefs: { model.loadAhrefsReferringDomains() },
                 loadUbersuggest: model.loadUbersuggestReferringDomains,
                 loadSearchConsole: model.syncGSCBacklinksThroughChrome,
                 dataForSEORunning: model.backlinkDrilldownRunning,
@@ -1845,6 +3294,130 @@ private struct SourceProfileHistoryChart: View {
     }
 }
 
+private struct AhrefsRawBackupPanel: View {
+    let report: AhrefsBacklinkImport?
+    let running: Bool
+    let limit: Int
+    let reload: () -> Void
+    @State private var page = 0
+    private let pageSize = 100
+
+    private var links: [AhrefsRawBacklink] { report?.links ?? [] }
+    private var pageCount: Int { max(1, Int(ceil(Double(links.count) / Double(pageSize)))) }
+    private var currentPage: Int { min(max(0, page), pageCount - 1) }
+    private var shownLinks: [AhrefsRawBacklink] { Array(links.dropFirst(currentPage * pageSize).prefix(pageSize)) }
+    private var spamPercent: Double { guard !links.isEmpty else { return 0 }; return Double(report?.spamCount ?? 0) / Double(links.count) }
+    private var dofollowPercent: Double { guard !links.isEmpty else { return 0 }; return Double(report?.dofollowCount ?? 0) / Double(links.count) }
+    private func integer(_ value: Int) -> String { value.formatted(.number.grouping(.automatic)) }
+    private func percent(_ value: Double) -> String { value.formatted(.percent.precision(.fractionLength(1))) }
+
+    var body: some View {
+        GroupBox("Резервная копия ссылок Ahrefs") {
+            VStack(alignment: .leading, spacing: 14) {
+                if let report, report.hasRawBackup {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 180), spacing: 12), count: 2), spacing: 12) {
+                        backupMetric("Обратные ссылки", value: integer(report.links.count), subtitle: "сохранено отдельных ссылок")
+                        backupMetric("Уникальные хосты-доноры", value: integer(report.domains.count), subtitle: "сгруппировано локально")
+                        backupMetric("Спамные ссылки по Ahrefs", value: percent(spamPercent), subtitle: "\(integer(report.spamCount)) ссылок", accent: .red)
+                        backupMetric("Медианный DR доноров", value: report.medianDomainRating.formatted(.number.precision(.fractionLength(1))), subtitle: "по сохранённым ссылкам")
+                    }
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("Распределение ссылок по качеству").font(.headline)
+                        distribution(title: "Спам-сигнал Ahrefs", leading: "Спамные — \(integer(report.spamCount))", trailing: "Без отметки спама — \(integer(report.links.count - report.spamCount))", value: spamPercent, tint: .red, inverse: true)
+                        Divider()
+                        distribution(title: "Dofollow / Nofollow", leading: "Dofollow — \(integer(report.dofollowCount)) (\(percent(dofollowPercent)))", trailing: "Nofollow — \(integer(report.nofollowCount)) (\(percent(1 - dofollowPercent)))", value: dofollowPercent, tint: .blue)
+                    }
+                    .padding(14)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(.quaternary))
+
+                    HStack {
+                        Text("Снимок: \(report.importedAt.formatted(date: .abbreviated, time: .shortened)) · лимит \(integer(report.limit))")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Обновить копию", systemImage: "arrow.clockwise", action: reload).disabled(running)
+                        Button("Экспортировать CSV", systemImage: "square.and.arrow.down") { export(report.links) }
+                    }
+
+                    rawTable
+                } else {
+                    ContentUnavailableView("Резервная копия Ahrefs ещё не загружена", systemImage: "externaldrive.badge.plus", description: Text("Загрузите до \(integer(limit)) отдельных ссылок. Приложение затем само сгруппирует их по донорам."))
+                    Button(running ? "Загружаем копию Ahrefs…" : "Загрузить ссылки Ahrefs", systemImage: "arrow.down.circle", action: reload)
+                        .buttonStyle(.borderedProminent).disabled(running)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onChange(of: links.count) { _, _ in page = 0 }
+    }
+
+    private func backupMetric(_ label: String, value: String, subtitle: String, accent: Color = .primary) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label).font(.subheadline).foregroundStyle(.secondary)
+            Text(value).font(.system(size: 32, weight: .semibold, design: .rounded)).foregroundStyle(accent)
+            Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
+        .padding(16)
+        .background(.background, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(.quaternary))
+    }
+
+    private func distribution(title: String, leading: String, trailing: String, value: Double, tint: Color, inverse: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.subheadline.weight(.semibold))
+            GeometryReader { geometry in
+                let primary = max(0, min(1, inverse ? value : value))
+                HStack(spacing: 5) {
+                    Capsule().fill(tint.opacity(0.78)).frame(width: max(4, geometry.size.width * primary))
+                    Capsule().fill((inverse ? Color.green : Color.gray).opacity(0.5)).frame(maxWidth: .infinity)
+                }
+            }
+            .frame(height: 12)
+            HStack { Text(leading); Spacer(); Text(trailing) }.font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var rawTable: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Saved raw links").font(.headline)
+                Spacer()
+                Text("\(currentPage * pageSize + 1)–\(min((currentPage + 1) * pageSize, links.count)) of \(links.count)").font(.caption).foregroundStyle(.secondary)
+                Button { page = max(0, currentPage - 1) } label: { Image(systemName: "chevron.left") }.disabled(currentPage == 0)
+                Button { page = min(pageCount - 1, currentPage + 1) } label: { Image(systemName: "chevron.right") }.disabled(currentPage + 1 >= pageCount)
+            }
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 0) {
+                GridRow {
+                    Text("Source / anchor").font(.caption.weight(.semibold))
+                    Text("Donor").font(.caption.weight(.semibold))
+                    Text("Follow").font(.caption.weight(.semibold))
+                    Text("DR / traffic").font(.caption.weight(.semibold))
+                    Text("First seen").font(.caption.weight(.semibold))
+                }
+                Divider().gridCellColumns(5)
+                ForEach(shownLinks) { link in
+                    GridRow {
+                        VStack(alignment: .leading, spacing: 2) { Text(link.sourceURL).lineLimit(1); if !link.anchor.isEmpty { Text(link.anchor).font(.caption).foregroundStyle(.secondary).lineLimit(1) } }
+                        Text(link.sourceDomain).lineLimit(1)
+                        Text(link.isDofollow ? "Dofollow" : "Nofollow").foregroundStyle(link.isDofollow ? .green : .secondary)
+                        Text("\(link.domainRating.formatted(.number.precision(.fractionLength(1)))) / \(integer(link.traffic))")
+                        Text(link.firstSeen.isEmpty ? "—" : link.firstSeen).lineLimit(1)
+                    }
+                    .font(.caption)
+                    Divider().gridCellColumns(5)
+                }
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private func export(_ links: [AhrefsRawBacklink]) {
+        URLListTransfer.export(name: "Ahrefs-Raw-Backlinks", header: ["Source URL", "Source domain", "Target URL", "Anchor", "Follow", "Ahrefs spam", "Domain DR", "URL rating", "Page traffic", "Domain traffic", "First seen", "Last seen", "HTTP", "Type", "Title", "Languages"], rows: links.map { link in [link.sourceURL, link.sourceDomain, link.targetURL, link.anchor, link.isDofollow ? "Dofollow" : "Nofollow", link.isSpam ? "Yes" : "No", String(link.domainRating), String(link.urlRating), String(link.traffic), String(link.trafficDomain), link.firstSeen, link.lastSeen, String(link.httpCode), link.linkType, link.title, link.languages.joined(separator: " | ")] }, site: report?.target ?? "")
+    }
+}
+
 private struct BacklinkComparisonDashboard: View {
     let dataForSEO: Set<String>
     let dataForSEORanks: [String: Int]
@@ -1857,6 +3430,7 @@ private struct BacklinkComparisonDashboard: View {
     let ubersuggestSpamDomains: Set<String>
     let searchConsole: Set<String>
     let searchConsoleDetails: [GSCBacklinkDonor]
+    let bingDetails: [BacklinkSourceDetail]
     let site: String
     let loadDataForSEO: () -> Void
     let loadAhrefs: () -> Void
@@ -1885,7 +3459,7 @@ private struct BacklinkComparisonDashboard: View {
                 if !dataForSEO.isEmpty && !ubersuggest.isEmpty && !searchConsole.isEmpty {
                     DomainOverlapPanel(title: "DataForSEO × Ubersuggest × Search Console", segments: triple())
                 }
-                if !dataForSEO.isEmpty || !ahrefs.isEmpty || !ubersuggest.isEmpty || !searchConsole.isEmpty {
+                if !dataForSEO.isEmpty || !ahrefs.isEmpty || !ubersuggest.isEmpty || !searchConsole.isEmpty || !bingDetails.isEmpty {
                     ReferringDomainSourceTable(
                         dataForSEO: dataForSEO,
                         dataForSEORanks: dataForSEORanks,
@@ -1898,6 +3472,7 @@ private struct BacklinkComparisonDashboard: View {
                         ubersuggestSpamDomains: ubersuggestSpamDomains,
                         searchConsole: searchConsole,
                         searchConsoleDetails: searchConsoleDetails,
+                        bingDetails: bingDetails,
                         site: site
                     )
                 }
@@ -1939,6 +3514,7 @@ private struct ReferringDomainSourceRow: Identifiable {
     let inDataForSEO: Bool
     let inUbersuggest: Bool
     let inSearchConsole: Bool
+    let inBing: Bool
     var id: String { domain }
 
     var providers: String {
@@ -1947,6 +3523,7 @@ private struct ReferringDomainSourceRow: Identifiable {
         if inUbersuggest { values.append("Ubersuggest") }
         if inDataForSEO { values.append("DataForSEO") }
         if inSearchConsole { values.append("Search Console") }
+        if inBing { values.append("Bing Webmaster") }
         return values.joined(separator: ", ")
     }
 }
@@ -1965,6 +3542,7 @@ private struct ReferringDomainSourceTable: View {
     let ubersuggestSpamDomains: Set<String>
     let searchConsole: Set<String>
     let searchConsoleDetails: [GSCBacklinkDonor]
+    let bingDetails: [BacklinkSourceDetail]
     let site: String
 
     private var detailsByDomain: [String: [BacklinkSourceDetail]] {
@@ -1986,9 +3564,13 @@ private struct ReferringDomainSourceTable: View {
             GSCBacklinkImportService.normalizedDomain($0.sourceDomain)
         }
     }
+    private var bingDetailsByDomain: [String: [BacklinkSourceDetail]] {
+        Dictionary(grouping: bingDetails) { GSCBacklinkImportService.normalizedDomain($0.sourceDomain) }
+    }
+    private var bingDomains: Set<String> { Set(bingDetailsByDomain.keys) }
 
     private func anchorSummary(for domain: String) -> String {
-        let anchors = detailsByDomain[domain, default: []]
+        let anchors = (detailsByDomain[domain, default: []] + bingDetailsByDomain[domain, default: []])
             .map { $0.anchor.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         var seen = Set<String>()
@@ -2001,7 +3583,8 @@ private struct ReferringDomainSourceTable: View {
         var seen = Set<String>()
         let dataForSEOURLs = detailsByDomain[domain, default: []].map(\.sourceURL)
         let searchConsoleURLs = searchConsoleDetailsByDomain[domain, default: []].map(\.sourceURL)
-        return (dataForSEOURLs + searchConsoleURLs)
+        let bingURLs = bingDetailsByDomain[domain, default: []].map(\.sourceURL)
+        return (dataForSEOURLs + searchConsoleURLs + bingURLs)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
             .sorted()
@@ -2021,7 +3604,7 @@ private struct ReferringDomainSourceTable: View {
     }
 
     private var rows: [ReferringDomainSourceRow] {
-        let all = dataForSEO.union(ahrefs).union(ubersuggest).union(searchConsole)
+        let all = dataForSEO.union(ahrefs).union(ubersuggest).union(searchConsole).union(bingDomains)
         return all.map { domain in
             ReferringDomainSourceRow(
                 domain: domain,
@@ -2033,7 +3616,8 @@ private struct ReferringDomainSourceTable: View {
                 inAhrefs: ahrefs.contains(domain),
                 inDataForSEO: dataForSEO.contains(domain),
                 inUbersuggest: ubersuggest.contains(domain),
-                inSearchConsole: searchConsole.contains(domain)
+                inSearchConsole: searchConsole.contains(domain),
+                inBing: bingDomains.contains(domain)
             )
         }
         .sorted {
@@ -2094,7 +3678,8 @@ private struct ReferringDomainSourceTable: View {
                 row.inAhrefs ? "Yes" : "No",
                 row.inDataForSEO ? "Yes" : "No",
                 row.inUbersuggest ? "Yes" : "No",
-                row.inSearchConsole ? "Yes" : "No"
+                row.inSearchConsole ? "Yes" : "No",
+                row.inBing ? "Yes" : "No"
             ]
         }
     }
@@ -2102,7 +3687,7 @@ private struct ReferringDomainSourceTable: View {
     private func exportComparison() {
         URLListTransfer.export(
             name: "Referring-Domain-Comparison",
-            header: ["Data providers", "Domain", "Detailed source URLs", "Ahrefs DR", "DataForSEO DR", "Anchors", "Page type", "Known status", "Broken", "Ahrefs", "DataForSEO", "Ubersuggest", "Search Console"],
+            header: ["Data providers", "Domain", "Detailed source URLs", "Ahrefs DR", "DataForSEO DR", "Anchors", "Page type", "Known status", "Broken", "Ahrefs", "DataForSEO", "Ubersuggest", "Search Console", "Bing Webmaster"],
             rows: exportRows,
             site: site
         )
@@ -3361,14 +4946,585 @@ struct URLsView: View {
     }
 }
 
+struct AISearchProjectsView: View {
+    @ObservedObject var store: AISearchProjectStore
+    @State private var selectedID: UUID?
+    @State private var name = ""
+    @State private var siteURL = "https://"
+    @State private var aliases = ""
+    @State private var folders: [AISearchQueryFolder] = []
+    @State private var queries: [AISearchQuery] = []
+    @State private var selectedFolderID: UUID?
+    @State private var newFolderName = ""
+    @State private var bulkQueries = ""
+    @State private var engines: Set<AISearchEngine> = [.alice, .googleAI]
+    @State private var language = "ru"
+    @State private var country = "RU"
+    @State private var uule = ""
+    @State private var device: AISearchDevice = .desktop
+    @State private var proxyCountryCode = "DIRECT"
+    @State private var extraParameters = ""
+    @State private var importingPositions = false
+    @State private var status = ""
+    @State private var running = false
+    @State private var eventLog: [String] = []
+    @State private var positionEngineFilter: AISearchEngine?
+
+    private var selected: AISearchProject? { store.projects.first { $0.id == selectedID } ?? store.projects.first }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("AI Search projects", systemImage: "sparkle.magnifyingglass").font(.title2.weight(.semibold))
+                Spacer()
+                Text("Brand visibility in AI and search answers").font(.caption).foregroundStyle(.secondary)
+            }
+            GeometryReader { proxy in
+                HStack(alignment: .top, spacing: 14) {
+                    projectList
+                        .frame(width: ModuleSidebarStyle.width, alignment: .leading)
+                        .moduleSidebarGlass()
+                    Divider()
+                    editor
+                        .frame(width: max(320, proxy.size.width - ModuleSidebarStyle.width - 22), alignment: .leading)
+                }
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onAppear { if selectedID == nil, let first = store.projects.first { load(first) } }
+        .onChange(of: selectedID) { _, _ in if let selected { load(selected) } }
+        .fileImporter(isPresented: $importingPositions, allowedContentTypes: [.plainText, .commaSeparatedText]) { result in
+            guard case let .success(url) = result else { return }
+            let granted = url.startAccessingSecurityScopedResource(); defer { if granted { url.stopAccessingSecurityScopedResource() } }
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { status = "Could not read the positions file."; return }
+            let imported = parsePositions(text).map { query in
+                var grouped = query; grouped.folderID = selectedFolderID; return grouped
+            }
+            guard !imported.isEmpty else { status = "No search queries found in the file."; return }
+            queries = imported; status = "Imported (imported.count) queries. Review the comment column and save the project."
+        }
+    }
+
+    private var projectList: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Projects").font(.headline)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(store.projects) { project in
+                        Button { selectedID = project.id } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(project.name).fontWeight(.semibold).lineLimit(1)
+                                Text(project.siteURL).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                Text("\(project.queries.count) queries · \(project.engines.count) sources").font(.caption).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                            .background(selectedID == project.id ? Color.accentColor.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
+            Text("Настройки, промты и папки редактируются во вкладке Projects.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var editor: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(selected?.name.isEmpty == false ? selected!.name : "New AI project").font(.title3.weight(.semibold))
+                        Text("These projects do not crawl the website. They open selected search and AI services through CDP/Chrome.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let selected {
+                        Button(running ? "Monitoring…" : "Run monitoring") { run(selected) }
+                            .buttonStyle(.borderedProminent).disabled(running || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || queries.isEmpty)
+                        Button(role: .destructive) { store.remove(selected); selectedID = store.projects.first?.id; if let first = store.projects.first { load(first) } else { newProject() } } label: { Image(systemName: "trash") }
+                    }
+                }
+                if false {
+                GroupBox("Brand") {
+                    Grid(horizontalSpacing: 10, verticalSpacing: 8) {
+                        GridRow { Text("Project name").frame(width: 130, alignment: .leading); TextField("Brand monitoring", text: $name) }
+                        GridRow { Text("Website").frame(width: 130, alignment: .leading); TextField("https://example.com", text: $siteURL) }
+                        GridRow { Text("Brand aliases").frame(width: 130, alignment: .leading); TextField("One name per comma", text: $aliases) }
+                    }
+                    Text("Aliases include spelling variants, product names and transliterations. They are checked in visible answer text; a brand link is checked separately by your website domain.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                GroupBox("Systems to monitor") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Нейроответы в поиске").font(.subheadline.weight(.semibold))
+                        AISearchFlowLayout(spacing: 9) {
+                            ForEach(AISearchEngine.neuroAnswerSystems) { engine in
+                                engineToggle(engine)
+                            }
+                        }
+                        Divider()
+                        HStack(spacing: 10) {
+                            Text("Нейросети (чат-боты)").font(.subheadline.weight(.semibold))
+                            Toggle("Все", isOn: Binding(
+                                get: { Set(AISearchEngine.chatBotSystems).isSubset(of: engines) },
+                                set: { enabled in
+                                    if enabled { engines.formUnion(AISearchEngine.chatBotSystems) }
+                                    else { engines.subtract(AISearchEngine.chatBotSystems) }
+                                }
+                            )).toggleStyle(.checkbox)
+                        }
+                        AISearchFlowLayout(spacing: 9) {
+                            ForEach(AISearchEngine.chatBotSystems) { engine in
+                                engineToggle(engine)
+                            }
+                        }
+                        if engines.contains(.google) || engines.contains(.yandex) {
+                            Divider()
+                            Text("Дополнительные поисковые системы").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            AISearchFlowLayout(spacing: 9) {
+                                engineToggle(.google)
+                                engineToggle(.yandex)
+                            }
+                        }
+                    }
+                    Text("Google AI Overview сохраняет текст ответа отдельно от источников справа. Для чат-ботов войдите в аккаунты один раз в отдельном профиле Chrome; результаты каждого сервиса сохраняются раздельно.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                GroupBox("Regional and request settings") {
+                    Grid(horizontalSpacing: 10, verticalSpacing: 8) {
+                        GridRow { Text("Language").frame(width: 130, alignment: .leading); TextField("ru", text: $language).frame(width: 100); Text("Google hl / Yandex language").font(.caption).foregroundStyle(.secondary) }
+                        GridRow { Text("Country").frame(width: 130, alignment: .leading); TextField("RU", text: $country).frame(width: 100); Text("Google gl; Yandex region may need lr in extra parameters").font(.caption).foregroundStyle(.secondary) }
+                        GridRow { Text("Google UULE").frame(width: 130, alignment: .leading); TextField("Optional encoded location", text: $uule) }
+                        GridRow { Text("Device").frame(width: 130, alignment: .leading); Picker("Device", selection: $device) { ForEach(AISearchDevice.allCases) { Text($0.rawValue).tag($0) } }.labelsHidden().frame(width: 120) }
+                        GridRow { Text("Proxy country").frame(width: 130, alignment: .leading); Picker("Proxy country", selection: $proxyCountryCode) { ForEach(DecodoProxyCountry.all) { Text($0.name).tag($0.code) } }.labelsHidden().frame(width: 240) }
+                        GridRow { Text("Extra GET parameters").frame(width: 130, alignment: .leading); TextField("safe=active&num=10", text: $extraParameters) }
+                    }
+                    Text("Recommended additional controls: city/region (`uule` for Google, `lr` for Yandex), language, desktop/mobile, SafeSearch, number of results and a separate run schedule. Parameters are saved per project and are visible in the request URL.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                promptClustersEditor
+                HStack {
+                    Button("Save project") { save() }.buttonStyle(.borderedProminent).disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || siteURL == "https://")
+                    if !status.isEmpty { Text(status).font(.caption).foregroundStyle(status.localizedCaseInsensitiveContains("could not") || status.localizedCaseInsensitiveContains("error") ? .red : .secondary) }
+                }
+                }
+                if let selected {
+                    authorizationOverview(for: selected)
+                    visibilityChart(for: selected)
+                    positionsTable(for: selected)
+                    let savedLog = store.latestRun(for: selected.id)?.eventLog ?? []
+                    eventLogView(running ? eventLog : savedLog)
+                    if let run = store.latestRun(for: selected.id) { latestResults(run) }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 8)
+        }
+    }
+
+    private var promptClustersEditor: some View {
+        GroupBox("Промты и папки") {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 8) {
+                    Text("Папка").font(.caption.weight(.semibold))
+                    Picker("Папка", selection: $selectedFolderID) {
+                        Text("Все папки").tag(UUID?.none)
+                        ForEach(folders) { folder in Text(folder.name).tag(Optional(folder.id)) }
+                    }.labelsHidden().frame(width: 190)
+                    TextField("Новая папка", text: $newFolderName).frame(width: 150)
+                    Button("Добавить") { addFolder() }.disabled(newFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if let folderID = selectedFolderID {
+                        Button(role: .destructive) { removeFolder(folderID) } label: { Image(systemName: "trash") }
+                            .help("Удалить выбранную папку; промты останутся без папки")
+                    }
+                }
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Добавить списком").font(.caption.weight(.semibold))
+                        TextEditor(text: $bulkQueries).font(.caption.monospaced())
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary)).frame(height: 72)
+                        HStack {
+                            Button("Добавить промты") { addBulkQueries() }.disabled(bulkQueries.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("Импорт CSV/TXT…", systemImage: "square.and.arrow.down") { importingPositions = true }
+                        }
+                        Text("По одному промту в строке. Можно: промт;комментарий.").font(.caption).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Кластеры").font(.caption.weight(.semibold))
+                        ForEach(folders) { folder in
+                            let count = queries.filter { $0.folderID == folder.id }.count
+                            HStack(spacing: 5) { Circle().fill(.green).frame(width: 7, height: 7); Text("\(folder.name) (\(count))") }
+                                .font(.caption)
+                        }
+                    }.frame(width: 180, alignment: .leading)
+                }
+                HStack { Text("Промт").font(.caption.weight(.semibold)).frame(maxWidth: .infinity, alignment: .leading); Text("Папка").font(.caption.weight(.semibold)).frame(width: 150, alignment: .leading); Text("Комментарий").font(.caption.weight(.semibold)).frame(width: 150, alignment: .leading); Text("").frame(width: 22) }
+                ForEach($queries) { $query in
+                    if selectedFolderID == nil || query.folderID == selectedFolderID {
+                        HStack(spacing: 8) {
+                            TextField("Поисковый запрос или AI-промт", text: $query.phrase)
+                            Picker("Папка", selection: $query.folderID) {
+                                Text("Без папки").tag(UUID?.none)
+                                ForEach(folders) { folder in Text(folder.name).tag(Optional(folder.id)) }
+                            }.labelsHidden().frame(width: 150)
+                            TextField("Позиция или заметка", text: $query.comment).frame(width: 150)
+                            Button { queries.removeAll { $0.id == query.id } } label: { Image(systemName: "minus.circle") }.buttonStyle(.borderless)
+                        }
+                    }
+                }
+                Button("Добавить один промт", systemImage: "plus") { queries.append(AISearchQuery(folderID: selectedFolderID)) }
+            }
+        }
+    }
+    private func defaultQueryFolders() -> [AISearchQueryFolder] {
+        ["Новая группа 1", "Новая группа 2", "Новая группа 3", "Новая группа 4"].map { AISearchQueryFolder(name: $0) }
+    }
+    private func addFolder() {
+        let title = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
+        let folder = AISearchQueryFolder(name: title)
+        folders.append(folder); selectedFolderID = folder.id; newFolderName = ""
+    }
+    private func removeFolder(_ id: UUID) {
+        folders.removeAll { $0.id == id }
+        for index in queries.indices where queries[index].folderID == id { queries[index].folderID = nil }
+        selectedFolderID = nil
+    }
+    private func addBulkQueries() {
+        let lines = bulkQueries.components(separatedBy: .newlines)
+        let added = lines.compactMap { line -> AISearchQuery? in
+            let parts = line.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+            let phrase = String(parts.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !phrase.isEmpty else { return nil }
+            let comment = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            return AISearchQuery(phrase: phrase, comment: comment, folderID: selectedFolderID)
+        }
+        queries.append(contentsOf: added); bulkQueries = ""
+        status = "Добавлено промтов: \(added.count)"
+    }
+
+    private func newProject() {
+        selectedID = nil; name = ""; siteURL = "https://"; aliases = ""; folders = defaultQueryFolders(); queries = []; selectedFolderID = folders.first?.id; bulkQueries = ""; engines = [.alice, .googleAI]; language = "ru"; country = "RU"; uule = ""; device = .desktop; proxyCountryCode = "DIRECT"; extraParameters = ""; status = ""
+    }
+    private func load(_ project: AISearchProject) {
+        selectedID = project.id; name = project.name; siteURL = project.siteURL; aliases = project.brandAliases.joined(separator: ", "); folders = project.folders.isEmpty ? defaultQueryFolders() : project.folders; queries = project.queries; selectedFolderID = folders.first?.id; bulkQueries = ""; engines = project.engines; language = project.language; country = project.country; uule = project.uule; device = project.device; proxyCountryCode = project.proxyCountryCode; extraParameters = project.extraGETParameters; status = ""
+    }
+    @ViewBuilder private func engineToggle(_ engine: AISearchEngine) -> some View {
+        Toggle(isOn: Binding(
+            get: { engines.contains(engine) },
+            set: { enabled in
+                if enabled { engines.insert(engine) }
+                else { engines.remove(engine) }
+            }
+        )) {
+            HStack(spacing: 5) {
+                AIProviderIcon(engine: engine)
+                Text(engine.shortTitle)
+            }
+        }
+        .toggleStyle(.checkbox)
+    }
+    private func authorizationOverview(for project: AISearchProject) -> some View {
+        let latest = store.latestRun(for: project.id)
+        return GroupBox("Статус систем") {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(project.engines.sorted { $0.shortTitle < $1.shortTitle }) { engine in
+                    let result = latest?.results.last { $0.engine == engine }
+                    HStack {
+                        Text(engine.shortTitle)
+                        Spacer()
+                        Text(result?.authorizationStatus.displayName ?? "Ещё не проверялось")
+                            .foregroundStyle(authorizationColor(result?.authorizationStatus))
+                        if result?.captchaDetected == true { Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange) }
+                    }.font(.caption)
+                }
+            }
+            Text("Статус определяется при запуске. Для чат-ботов «Нужно войти» означает, что следует авторизоваться в отдельном окне AI Search Chrome.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+    private func visibilityChart(for project: AISearchProject) -> some View {
+        let points = visibilityPoints(for: project)
+        return GroupBox("Видимость бренда") {
+            if points.isEmpty {
+                Text("График появится после первого завершённого запуска.").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Chart(points) { point in
+                    LineMark(x: .value("Date", point.date), y: .value("Share", point.mentionPercent))
+                        .foregroundStyle(.blue).symbol(.circle)
+                        .interpolationMethod(.catmullRom)
+                    LineMark(x: .value("Date", point.date), y: .value("Share", point.linkPercent))
+                        .foregroundStyle(.green).symbol(.square)
+                        .interpolationMethod(.catmullRom)
+                }
+                .chartYScale(domain: 0...100)
+                .chartYAxis { AxisMarks(position: .leading) { value in AxisGridLine(); AxisValueLabel { if let number = value.as(Double.self) { Text("\(Int(number))%") } } } }
+                .chartLegend(position: .bottom) {
+                    HStack(spacing: 18) {
+                        Label("Упоминание", systemImage: "circle.fill").foregroundStyle(.blue)
+                        Label("Ссылка", systemImage: "square.fill").foregroundStyle(.green)
+                    }.font(.caption)
+                }
+                .frame(height: 180)
+                if let last = points.last { Text("Последний запуск: упоминание \(last.mentionPercent, specifier: "%.0f")% · ссылка \(last.linkPercent, specifier: "%.0f")%.").font(.caption).foregroundStyle(.secondary) }
+            }
+        }
+    }
+    private func positionsTable(for project: AISearchProject) -> some View {
+        let allEngines = project.engines.sorted { $0.shortTitle < $1.shortTitle }
+        let displayedEngines = positionEngineFilter.map { [$0] } ?? allEngines
+        let visibleQueries = project.queries.filter { selectedFolderID == nil || $0.folderID == selectedFolderID }
+        let hasPositions = visibleQueries.contains { query in
+            allEngines.contains { latestPosition(for: query.id, engine: $0, projectID: project.id).current != nil }
+        }
+        return GroupBox("Позиции по промтам") {
+            VStack(alignment: .leading, spacing: 9) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        positionTab(title: "Все", engine: nil, hasPosition: hasPositions)
+                        ForEach(allEngines) { engine in
+                            let marked = visibleQueries.contains {
+                                latestPosition(for: $0.id, engine: engine, projectID: project.id).current != nil
+                            }
+                            positionTab(title: engine.shortTitle, engine: engine, hasPosition: marked)
+                        }
+                    }
+                }
+                Text("Позиция — место бренда в нумерованном ответе AI или среди ссылок выдачи. В скобках — изменение к предыдущему запуску: ↑ лучше, ↓ хуже.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if displayedEngines.isEmpty || visibleQueries.isEmpty {
+                    Text("Добавьте промты и выберите системы для мониторинга.").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 7) {
+                            GridRow {
+                                Text("Промт").font(.caption.weight(.semibold)).frame(width: 310, alignment: .leading)
+                                ForEach(displayedEngines) { engine in
+                                    Text(engine.shortTitle).font(.caption.weight(.semibold)).frame(width: 135, alignment: .leading)
+                                }
+                                Text("Комментарий / перевод").font(.caption.weight(.semibold)).frame(width: 250, alignment: .leading)
+                            }
+                            Divider()
+                            ForEach(visibleQueries) { query in
+                                GridRow {
+                                    Text(query.phrase).font(.caption).lineLimit(2).frame(width: 310, alignment: .leading)
+                                    ForEach(displayedEngines) { engine in
+                                        positionCell(latestPosition(for: query.id, engine: engine, projectID: project.id))
+                                            .frame(width: 135, alignment: .leading)
+                                    }
+                                    Text(query.comment.isEmpty ? "—" : query.comment).font(.caption).lineLimit(2).frame(width: 250, alignment: .leading)
+                                }
+                            }
+                        }.padding(.vertical, 2)
+                    }.frame(maxHeight: 240)
+                }
+                DisclosureGroup("История позиций") {
+                    positionHistoryTable(project: project, queries: visibleQueries, engines: displayedEngines)
+                }.font(.caption)
+            }
+        }
+    }
+    @ViewBuilder private func positionHistoryTable(project: AISearchProject, queries: [AISearchQuery], engines: [AISearchEngine]) -> some View {
+        let runs = Array((store.runs[project.id] ?? []).prefix(12))
+        if runs.isEmpty {
+            Text("История появится после первого запуска мониторинга.").foregroundStyle(.secondary)
+        } else {
+            ScrollView(.horizontal, showsIndicators: true) {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                    GridRow {
+                        Text("Промт · система").fontWeight(.semibold).frame(width: 300, alignment: .leading)
+                        ForEach(runs) { run in Text(run.date.formatted(date: .numeric, time: .omitted)).frame(width: 92, alignment: .leading) }
+                        Text("Комментарий / перевод").fontWeight(.semibold).frame(width: 250, alignment: .leading)
+                    }
+                    ForEach(queries) { query in
+                        ForEach(engines) { engine in
+                            GridRow {
+                                Text("\(query.phrase) · \(engine.shortTitle)").lineLimit(1).frame(width: 300, alignment: .leading)
+                                ForEach(runs) { run in
+                                    Text(run.results.last { $0.queryID == query.id && $0.engine == engine }?.positionInAnswer.map(String.init) ?? "—")
+                                        .monospacedDigit().frame(width: 92, alignment: .leading)
+                                }
+                                Text(query.comment.isEmpty ? "—" : query.comment).lineLimit(2).frame(width: 250, alignment: .leading)
+                            }
+                        }
+                    }
+                }.padding(.vertical, 5)
+            }.frame(maxHeight: 280)
+            Text("Слева — последний запуск, далее предыдущие. История хранится локально вместе с проектом.").foregroundStyle(.secondary)
+        }
+    }
+    @ViewBuilder private func positionTab(title: String, engine: AISearchEngine?, hasPosition: Bool) -> some View {
+        Button {
+            positionEngineFilter = engine
+        } label: {
+            HStack(spacing: 5) {
+                Circle().fill(hasPosition ? Color.green : Color.clear).frame(width: 7, height: 7)
+                Text(title)
+            }
+            .font(.caption.weight(positionEngineFilter == engine ? .semibold : .regular))
+            .padding(.horizontal, 9).padding(.vertical, 5)
+            .background(positionEngineFilter == engine ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08), in: Capsule())
+        }.buttonStyle(.plain)
+    }
+    private func latestPosition(for queryID: UUID, engine: AISearchEngine, projectID: UUID) -> (current: Int?, previous: Int?) {
+        let runs = store.runs[projectID] ?? []
+        guard let currentRun = runs.first else { return (nil, nil) }
+        let current = currentRun.results.last {
+            $0.queryID == queryID && $0.engine == engine
+        }?.positionInAnswer
+        guard current != nil else { return (nil, nil) }
+        let previous = runs.dropFirst().compactMap { run in
+            run.results.last { $0.queryID == queryID && $0.engine == engine }?.positionInAnswer
+        }.first
+        return (current, previous)
+    }
+    @ViewBuilder private func positionCell(_ position: (current: Int?, previous: Int?)) -> some View {
+        if let current = position.current {
+            HStack(spacing: 4) {
+                Text("\(current)").font(.caption.weight(.semibold))
+                if let previous = position.previous, previous != current {
+                    let improved = current < previous
+                    Text("(\(improved ? "↑" : "↓")\(abs(current - previous)))")
+                        .font(.caption)
+                        .foregroundStyle(improved ? .green : .red)
+                }
+            }
+        } else {
+            Text("—").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+    private func latestResults(_ run: AISearchRun) -> some View {
+        GroupBox("Полученные результаты") {
+            VStack(alignment: .leading, spacing: 7) {
+                Text("\(run.date.formatted(date: .abbreviated, time: .shortened)) · сохранено: \(run.results.count)").font(.caption).foregroundStyle(.secondary)
+                if !run.error.isEmpty { Text(run.error).font(.caption).foregroundStyle(.red) }
+                ForEach(run.results) { result in
+                    DisclosureGroup {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(result.answerText.isEmpty ? "Ответ не получен." : result.answerText).font(.caption).textSelection(.enabled)
+                            if !result.rightSideSources.isEmpty { Text("Источники: \(result.rightSideSources.joined(separator: ", "))").font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+                            HStack(spacing: 10) {
+                                Text("Позиция в ответе: \(result.positionInAnswer.map(String.init) ?? "—")")
+                                Text("Дата: \(result.capturedAt.formatted(date: .numeric, time: .shortened))")
+                                Text("Прокси: \(result.proxyCountryCode == "DIRECT" ? "Direct" : result.proxyCountryCode)")
+                                if !result.screenshotPath.isEmpty { Button("Скриншот") { openAIScreenshot(result.screenshotPath) }.buttonStyle(.link) }
+                            }.font(.caption).foregroundStyle(.secondary)
+                            if !result.error.isEmpty { Text(result.error).font(.caption).foregroundStyle(.red) }
+                        }.padding(.vertical, 3)
+                    } label: {
+                        HStack {
+                            Text("\(result.engine.shortTitle) · \(result.query)").lineLimit(1)
+                            Spacer()
+                            Label(result.brandMention ? "Упоминание" : "Нет упоминания", systemImage: result.brandMention ? "text.bubble.fill" : "text.bubble")
+                            Label(result.brandLink ? "Ссылка" : "Нет ссылки", systemImage: result.brandLink ? "link" : "link.badge.minus")
+                            Label(result.positionInAnswer.map { "Позиция \($0)" } ?? "Позиция —", systemImage: "list.number")
+                            if result.captchaDetected { Label("CAPTCHA", systemImage: "exclamationmark.shield").foregroundStyle(.orange) }
+                        }.font(.caption)
+                    }
+                }
+            }
+        }
+    }
+    @ViewBuilder private func eventLogView(_ events: [String]) -> some View {
+        if !events.isEmpty {
+            GroupBox("Журнал событий") {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(events.enumerated()), id: \.offset) { _, event in
+                            Text(event).font(.caption.monospaced()).lineLimit(1).textSelection(.enabled)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 112)
+            }
+        }
+    }
+    private func authorizationColor(_ status: AISearchAuthorizationStatus?) -> Color {
+        switch status {
+        case .ready?, .signedIn?: .green
+        case .captcha?: .orange
+        case .signInRequired?: .red
+        default: .secondary
+        }
+    }
+    private struct AIVisibilityPoint: Identifiable {
+        let id = UUID(); let date: Date; let mentionPercent: Double; let linkPercent: Double
+    }
+    private func visibilityPoints(for project: AISearchProject) -> [AIVisibilityPoint] {
+        (store.runs[project.id] ?? []).prefix(30).reversed().compactMap { run in
+            let completed = run.results.filter { !$0.captchaDetected && $0.authorizationStatus != .signInRequired && $0.error.isEmpty }
+            guard !completed.isEmpty else { return nil }
+            let total = Double(completed.count)
+            return AIVisibilityPoint(date: run.date, mentionPercent: Double(completed.filter(\.brandMention).count) / total * 100, linkPercent: Double(completed.filter(\.brandLink).count) / total * 100)
+        }
+    }
+    private func openAIScreenshot(_ path: String) {
+        let url = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: path) else { status = "Screenshot file is no longer available."; return }
+        if !NSWorkspace.shared.open(url) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    }
+    private func assembledProject(id: UUID = UUID(), createdAt: Date = Date()) -> AISearchProject {
+        AISearchProject(id: id, name: name.trimmingCharacters(in: .whitespacesAndNewlines), siteURL: siteURL.trimmingCharacters(in: .whitespacesAndNewlines), brandAliases: aliases.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }, folders: folders, queries: queries.filter { !$0.phrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }, engines: engines, language: language.trimmingCharacters(in: .whitespacesAndNewlines), country: country.trimmingCharacters(in: .whitespacesAndNewlines), uule: uule.trimmingCharacters(in: .whitespacesAndNewlines), device: device, proxyCountryCode: proxyCountryCode, extraGETParameters: extraParameters.trimmingCharacters(in: .whitespacesAndNewlines), createdAt: createdAt)
+    }
+    private func save() {
+        if let existing = selected { store.update(assembledProject(id: existing.id, createdAt: existing.createdAt)); selectedID = existing.id }
+        else { let project = assembledProject(); store.add(project); selectedID = project.id }
+        status = "Saved"
+    }
+    private func run(_ project: AISearchProject) {
+        save()
+        let toRun = selected ?? project
+        eventLog = ["Run queued. Opening the dedicated AI Search Chrome profile…"]
+        running = true; status = "Opening the dedicated AI Search Chrome profile…"
+        Task {
+            let report = await AISearchPlaywrightRunner.run(project: toRun) { message in
+                await MainActor.run { eventLog.append(message) }
+            }
+            await MainActor.run { store.append(run: report, projectID: toRun.id); running = false; status = report.error.isEmpty ? "Monitoring completed" : report.error }
+        }
+    }
+    private func parsePositions(_ text: String) -> [AISearchQuery] {
+        text.components(separatedBy: .newlines).compactMap { line in
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines); guard !trimmed.isEmpty else { return nil }
+            let fields = trimmed.components(separatedBy: CharacterSet(charactersIn: ";,\t"))
+            let phrase = (fields.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !phrase.isEmpty else { return nil }
+            return AISearchQuery(phrase: phrase, comment: fields.dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+}
+
+/// Compact wrapping layout for the source checkboxes.
+private struct AISearchFlowLayout: Layout {
+    var spacing: CGFloat = 8
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 500; var x: CGFloat = 0; var y: CGFloat = 0; var row: CGFloat = 0
+        for view in subviews { let size = view.sizeThatFits(.unspecified); if x + size.width > width, x > 0 { x = 0; y += row + spacing; row = 0 }; x += size.width + spacing; row = max(row, size.height) }
+        return CGSize(width: width, height: y + row)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var point = bounds.origin; var row: CGFloat = 0
+        for view in subviews { let size = view.sizeThatFits(.unspecified); if point.x + size.width > bounds.maxX, point.x > bounds.minX { point.x = bounds.minX; point.y += row + spacing; row = 0 }; view.place(at: point, proposal: ProposedViewSize(size)); point.x += size.width + spacing; row = max(row, size.height) }
+    }
+}
+
 struct SettingsView: View {
     @Binding var settings: CrawlSettings
     @Binding var localVision: LocalVisionSettings
     @Environment(\.dismiss) private var dismiss
     @State private var pageSpeedKey = PSIKeychain.load()
     @State private var openRouterKey = OpenRouterKeychain.load()
+    @State private var ruCaptchaKey = RuCaptchaKeyStore.load()
+    @AppStorage("ai-search-mode-enabled") private var aiSearchMode = false
+    @AppStorage("seo-text-analysis-enabled") private var seoTextAnalysisMode = false
     @State private var ahrefsKey = AhrefsKeychain.load()
     @State private var aiProviderSettings = AIProviderSettings.load()
+    @State private var decodoProxySettings = DecodoProxySettingsStore.load()
+    @State private var decodoProxyPort = String(DecodoProxySettingsStore.load().port)
+    @State private var decodoProxyUsername = DecodoProxyCredentials.load().username
+    @State private var decodoProxyPassword = DecodoProxyCredentials.load().password
+    @State private var decodoProxyTestStatus = ""
+    @State private var decodoProxyTesting = false
+    @State private var aiChromeProfileStatus = ""
     @State private var dataForSEOLogin = DataForSEOCredentials.load().login
     @State private var dataForSEOPassword = DataForSEOCredentials.load().password
     @StateObject private var searchConsole = SearchConsoleAuth.shared
@@ -3403,6 +5559,52 @@ struct SettingsView: View {
                 Toggle("Crawl subdomains", isOn: $settings.crawlSubdomains)
                 Toggle("Crawl URLs with parameters", isOn: $settings.crawlParameters)
 
+                GroupBox("Proxy Settings") {
+                    LabeledContent("Proxy Provider") { Text("Decodo") }
+                    LabeledContent("Proxy Host") {
+                        TextField("gate.decodo.com", text: $decodoProxySettings.host)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 310)
+                    }
+                    LabeledContent("Proxy Port") {
+                        TextField("7000", text: $decodoProxyPort)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 120)
+                    }
+                    LabeledContent("Username") {
+                        TextField("Enter username", text: $decodoProxyUsername)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 310)
+                    }
+                    LabeledContent("Password") {
+                        SecureField("Enter password", text: $decodoProxyPassword)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 310)
+                    }
+                    HStack {
+                        Button(decodoProxyTesting ? "Testing…" : "Test Connection") {
+                            guard saveDecodoProxySettings() else { return }
+                            decodoProxyTesting = true; decodoProxyTestStatus = ""
+                            Task {
+                                let result = await DecodoProxy.test(countryCode: "US")
+                                await MainActor.run {
+                                    decodoProxyTesting = false
+                                    switch result {
+                                    case .success(let value): decodoProxyTestStatus = "Connected · IP \(value.ip) · country \(value.country)"
+                                    case .failure(let error): decodoProxyTestStatus = error.message
+                                    }
+                                }
+                            }
+                        }.disabled(decodoProxyTesting)
+                        if !decodoProxyTestStatus.isEmpty {
+                            Text(decodoProxyTestStatus).font(.caption)
+                                .foregroundStyle(decodoProxyTestStatus.hasPrefix("Connected") ? Color.green : Color.red)
+                        }
+                    }
+                    Text("Project-level Proxy Country selects a Decodo residential country through gateway authentication. Direct keeps the previous connection behaviour. A proxy failure is reported as an error; the app does not silently retry without the proxy.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+
                 GroupBox("Automatic integrations") {
                     Toggle("Check crawled URLs through Google Search Console API", isOn: $settings.enableGSCURLInspection)
                     Text("Off by default. Uses the URL Inspection API quota after the crawl has collected eligible canonical pages.")
@@ -3428,6 +5630,47 @@ struct SettingsView: View {
                         }
                     }
                     Text(aiProviderSettings.provider.help).font(.caption).foregroundStyle(.secondary)
+                }
+                GroupBox("AI Search monitoring") {
+                    Toggle("AI Mode", isOn: $aiSearchMode)
+                    Text("Adds a separate AI Search section next to Projects. It monitors brand presence in Google, Google AI Mode, Yandex, Alice and ChatGPT through a dedicated local Chrome profile.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Divider()
+                    LabeledContent("AI Chrome Profile") {
+                        Text("ShareSpider AI · separate profile")
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 10) {
+                        Button("Open AI Chrome Profile") {
+                            do {
+                                try AIChromeProfile.open()
+                                aiChromeProfileStatus = "Chrome opened. Sign in to ChatGPT or another selected service in this separate window."
+                            } catch {
+                                aiChromeProfileStatus = error.localizedDescription
+                            }
+                        }
+                        Button("Show in Finder") { AIChromeProfile.revealInFinder() }
+                    }
+                    Text(AIChromeProfile.isCreated ? "Profile is ready. Its logins remain only on this Mac." : "A clean profile will be created on first open. Sign in once here before starting AI monitoring.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(AIChromeProfile.locationDescription)
+                        .font(.caption2).foregroundStyle(.tertiary).textSelection(.enabled)
+                    if !aiChromeProfileStatus.isEmpty {
+                        Text(aiChromeProfileStatus).font(.caption)
+                            .foregroundStyle(aiChromeProfileStatus.hasPrefix("Chrome opened") ? .green : .red)
+                    }
+                    PremiumCredentialField("RuCaptcha API key", text: $ruCaptchaKey)
+                    Text(ruCaptchaKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No RuCaptcha key configured." : "RuCaptcha key configured locally.")
+                        .font(.caption).foregroundStyle(ruCaptchaKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.secondary : Color.green)
+                    Text("The key is stored only on this Mac. The current parser detects a CAPTCHA and stops with a clear status; it never silently sends a CAPTCHA to a third-party service.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                GroupBox("SEO TXT · Text Analysis") {
+                    Toggle("SEO TXT", isOn: $seoTextAnalysisMode)
+                    Text("Adds a separate module next to AI Search: analysis history, up to 20 competitor URLs, an optional own page, extraction of text and headings, plus basic n-gram statistics.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("Source HTML and cleaned text are stored only on this Mac.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 if aiProviderSettings.agent == .hermes {
                     GroupBox("Hermes") {
@@ -3527,7 +5770,10 @@ struct SettingsView: View {
                 Button("Save") {
                     PSIKeychain.save(pageSpeedKey)
                     OpenRouterKeychain.save(openRouterKey)
+                    RuCaptchaKeyStore.save(ruCaptchaKey)
+                    AISearchModeSettings.enabled = aiSearchMode
                     AhrefsKeychain.save(ahrefsKey)
+                    guard saveDecodoProxySettings() else { return }
                     aiProviderSettings.save()
                     hermesSettings.save()
                     DataForSEOCredentials.save(login: dataForSEOLogin, password: dataForSEOPassword)
@@ -3542,6 +5788,27 @@ struct SettingsView: View {
         .padding(20)
         .background(LinearGradient(colors: [.white, Color(nsColor: .windowBackgroundColor)], startPoint: .top, endPoint: .bottom))
         .frame(width: 680, height: 680)
+        .onAppear {
+            RuCaptchaKeyStore.importDownloadsFileIfPresent()
+            if ruCaptchaKey.isEmpty { ruCaptchaKey = RuCaptchaKeyStore.load() }
+            DecodoProxyCredentials.importDownloadsFileIfPresent()
+            let decodo = DecodoProxyCredentials.load()
+            decodoProxyPort = String(decodoProxySettings.port)
+            if decodoProxyUsername.isEmpty { decodoProxyUsername = decodo.username }
+            if decodoProxyPassword.isEmpty { decodoProxyPassword = decodo.password }
+        }
+    }
+    private func saveDecodoProxySettings() -> Bool {
+        let host = decodoProxySettings.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty else { decodoProxyTestStatus = "Enter a proxy host."; return false }
+        guard let port = Int(decodoProxyPort.trimmingCharacters(in: .whitespacesAndNewlines)), (1...65_535).contains(port) else {
+            decodoProxyTestStatus = "Proxy Port must be a number from 1 to 65535."; return false
+        }
+        decodoProxySettings.host = host
+        decodoProxySettings.port = port
+        DecodoProxySettingsStore.save(decodoProxySettings)
+        DecodoProxyCredentials.save(username: decodoProxyUsername, password: decodoProxyPassword)
+        return true
     }
 }
 

@@ -1,0 +1,16 @@
+[
+  {"name":"Pricing","keywords":["цена","стоимость","прайс","тариф","cost","price","pricing"]},
+  {"name":"Benefits","keywords":["преимуществ","плюс","benefit","advantage"]},
+  {"name":"Indications","keywords":["показани","кому подходит","indication","suitable"]},
+  {"name":"Contraindications","keywords":["противопоказани","ограничени","risk","contraindication"]},
+  {"name":"Process","keywords":["этап","как проходит","процедур","how it works","process"]},
+  {"name":"Types","keywords":["виды","разновидност","метод","types"]},
+  {"name":"FAQ","keywords":["faq","вопрос","ответ","frequently asked"]},
+  {"name":"Reviews","keywords":["отзыв","review","testimonial"]},
+  {"name":"Comparison","keywords":["сравнен","отличи","versus","comparison"]},
+  {"name":"Results","keywords":["результат","до и после","before and after"]},
+  {"name":"Guarantees","keywords":["гаранти","warranty","guarantee"]},
+  {"name":"Recovery","keywords":["восстановлен","реабилитац","recovery"]},
+  {"name":"Definition","keywords":["что такое","what is","определени"]},
+  {"name":"Preparation","keywords":["подготовк","preparation"]}
+]

@@ -24,7 +24,9 @@ enum CodexCLI {
             let process = Process()
             let resultURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("sharespider-codex-\(UUID().uuidString).txt")
-            defer { try? FileManager.default.removeItem(at: resultURL) }
+            let diagnosticsURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("sharespider-codex-error-\(UUID().uuidString).txt")
+            defer { try? FileManager.default.removeItem(at: resultURL); try? FileManager.default.removeItem(at: diagnosticsURL) }
 
             process.executableURL = executable
             process.arguments = [
@@ -34,9 +36,14 @@ enum CodexCLI {
                 prompt
             ]
             // Codex can emit a sizeable diagnostic stream. A Pipe that nobody
-            // drains eventually fills and blocks the child process forever.
+            // drains eventually fills and blocks the child process forever;
+            // a temporary file both prevents that and preserves a useful
+            // quota/authentication diagnostic for the UI.
             process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
+            FileManager.default.createFile(atPath: diagnosticsURL.path, contents: nil)
+            let diagnosticsHandle = try? FileHandle(forWritingTo: diagnosticsURL)
+            process.standardError = diagnosticsHandle ?? FileHandle.nullDevice
+            defer { try? diagnosticsHandle?.close() }
 
             do { try process.run() } catch { return nil }
             let deadline = Date().addingTimeInterval(timeout)
@@ -45,7 +52,10 @@ enum CodexCLI {
             }
             guard !process.isRunning, process.terminationStatus == 0 else {
                 if process.isRunning { process.terminate() }
-                return nil
+                let diagnostic = (try? String(contentsOf: diagnosticsURL, encoding: .utf8))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if diagnostic.isEmpty { return nil }
+                return "AI-анализ не получен: Codex CLI: \(diagnostic.prefix(1_200))"
             }
             return try? String(contentsOf: resultURL, encoding: .utf8)
                 .trimmingCharacters(in: .whitespacesAndNewlines)

@@ -28,6 +28,7 @@ final class CrawlViewModel: ObservableObject {
     @Published private(set) var startedAt: Date?
     @Published var selectedIssue: Issue?
     @Published private(set) var overviewSelectionName: String?
+    @Published private(set) var overviewSelectionSection: String?
     @Published private(set) var overviewSelectionIDs: Set<UUID> = []
     /// URLs supplied by a property-wide GSC report.  They can be absent from
     /// the crawl, so keep them separately from local record identifiers.
@@ -62,6 +63,7 @@ final class CrawlViewModel: ObservableObject {
     @Published private(set) var backlinkSourceDetails: [BacklinkSourceDetail] = []
     @Published private(set) var backlinkHistory: [BacklinkHistoryPoint] = []
     @Published private(set) var gscBacklinkImport: GSCBacklinkImport?
+    @Published private(set) var bingBacklinkImport: BingWebmasterBacklinkImport?
     @Published private(set) var ahrefsBacklinkImport: AhrefsBacklinkImport?
     @Published private(set) var ubersuggestBacklinkImport: UbersuggestBacklinkImport?
     @Published private(set) var ahrefsComparisonRunning = false
@@ -79,12 +81,20 @@ final class CrawlViewModel: ObservableObject {
     @Published private(set) var ahrefsSourceStats = BacklinkSourceStats()
     @Published private(set) var ubersuggestSourceStats = BacklinkSourceStats()
     @Published private(set) var gscSourceStats = BacklinkSourceStats()
+    /// Calculated once when a full DataForSEO source dataset arrives. Repeating
+    /// this over thousands of records during every SwiftUI redraw can freeze
+    /// the Backlinks tab.
+    @Published private(set) var dataForSEOSourceStats = BacklinkSourceStats()
     @Published private(set) var ahrefsProfileClassifying = false
     @Published private(set) var ubersuggestProfileClassifying = false
     @Published private(set) var gscProfileClassifying = false
     @Published private(set) var gscBacklinkProgress = 0
     @Published private(set) var gscBacklinkTotal = 3
     @Published private(set) var gscBacklinkStage = "Not started"
+    @Published private(set) var bingComparisonRunning = false
+    @Published private(set) var bingComparisonProgress = 0
+    @Published private(set) var bingComparisonTotal = 1
+    @Published private(set) var bingComparisonMessage = "Not started"
     var backlinkComparisonRunning: Bool { ahrefsComparisonRunning || ubersuggestComparisonRunning }
     var backlinkProfileAnalysisRunning: Bool {
         backlinkDrilldownRunning || ahrefsComparisonRunning || ubersuggestComparisonRunning || gscChromeLinkSyncRunning ||
@@ -288,8 +298,10 @@ final class CrawlViewModel: ObservableObject {
            URLIdentity.isSamePage(project.startURL, startText) {
             let token = ProjectAuditTokenStore.load(projectID: projectID)
             selectedSettings.xBDAuditToken = token.isEmpty ? nil : token
+            selectedSettings.proxyCountryCode = project.proxyCountryCode
         } else {
             selectedSettings.xBDAuditToken = nil
+            selectedSettings.proxyCountryCode = "DIRECT"
         }
         Task { await diagnosticsLog.configuration(settings: selectedSettings) }
         launchConfiguredIntegrationsAtCrawlStart()
@@ -458,17 +470,20 @@ final class CrawlViewModel: ObservableObject {
         visualAuditRunning = false; visualAuditProgress = nil; visualAuditor = nil
         state = .idle; startedAt = nil; queued = 0
     }
-    func selectOverview(_ item: OverviewItem) {
+    func selectOverview(_ item: OverviewItem, section: String? = nil) {
         overviewSelectionName = item.name; overviewSelectionIDs = item.urlIDs; overviewSelectionImageItems = item.imageItems
-        overviewSelectionExternalURLs = gscSiteReport?.metrics.first(where: { $0.label == item.name })?.examples
+        overviewSelectionSection = section
+        overviewSelectionExternalURLs = item.externalURLs.isEmpty
+            ? (gscSiteReport?.metrics.first(where: { $0.label == item.name })?.examples
             ?? gscCoreWebVitalsReport?.metrics.first(where: { $0.label == item.name })?.examples ?? []
+            ) : item.externalURLs
         switch item.name {
         case BacklinkDrilldownKind.referringDomains.rawValue, "Referring Main Domains": loadBacklinkDrilldown(.referringDomains)
         case BacklinkDrilldownKind.backlinks.rawValue, "Referring Pages", "Dofollow Backlinks", "Nofollow Backlinks", "Broken Backlinks": loadBacklinkDrilldown(.backlinks)
         default: backlinkDrilldownKind = nil
         }
     }
-    func clearOverviewSelection() { overviewSelectionName = nil; overviewSelectionIDs = []; overviewSelectionExternalURLs = []; overviewSelectionImageItems = []; backlinkDrilldownKind = nil }
+    func clearOverviewSelection() { overviewSelectionName = nil; overviewSelectionSection = nil; overviewSelectionIDs = []; overviewSelectionExternalURLs = []; overviewSelectionImageItems = []; backlinkDrilldownKind = nil }
     /// Network workers deliver records independently. Publishing each one forces
     /// SwiftUI to redraw large tables hundreds of times per second, so records are
     /// committed in short batches while preserving their crawl order.
@@ -636,8 +651,10 @@ final class CrawlViewModel: ObservableObject {
             let vitals = self.gscCoreWebVitalsReport
             let propertyReports = self.gscPropertyReports
             let backlinks = self.backlinkReport
+            let sitemap = self.auditReport?.sitemap
+            let indexingRisk = self.gscIndexingRisk(for: snapshot, report: siteReport)
             let summaries = await Task.detached(priority: .utility) {
-                (IssueBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals), OverviewBuilder.appendingBacklinks(to: OverviewBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals, gscPropertyReports: propertyReports), records: snapshot, report: backlinks))
+                (IssueBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals, sitemap: sitemap), OverviewBuilder.appendingBacklinks(to: OverviewBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals, gscPropertyReports: propertyReports, gscIndexingRisk: indexingRisk, sitemap: sitemap), records: snapshot, report: backlinks))
             }.value
             guard !Task.isCancelled else { return }
             self.issues = summaries.0
@@ -647,9 +664,39 @@ final class CrawlViewModel: ObservableObject {
     }
 
     private func refreshSummariesNow() {
-        pendingSummaryRefresh?.cancel(); pendingSummaryRefresh = nil
-        issues = IssueBuilder.make(records, gscSiteReport: gscSiteReport, gscCoreWebVitalsReport: gscCoreWebVitalsReport)
-        overview = OverviewBuilder.appendingBacklinks(to: OverviewBuilder.make(records, gscSiteReport: gscSiteReport, gscCoreWebVitalsReport: gscCoreWebVitalsReport, gscPropertyReports: gscPropertyReports), records: records, report: backlinkReport)
+        // This method is also reached when a Chrome/GSC or backlink request
+        // completes during a large crawl.  Building all issues synchronously
+        // on MainActor used to freeze the window for minutes at 8k+ URLs.
+        // Keep only one newest aggregation task and perform the scan off-main.
+        pendingSummaryRefresh?.cancel()
+        let snapshot = records
+        let siteReport = gscSiteReport
+        let vitals = gscCoreWebVitalsReport
+        let propertyReports = gscPropertyReports
+        let backlinks = backlinkReport
+        let sitemap = auditReport?.sitemap
+        let indexingRisk = gscIndexingRisk(for: snapshot, report: siteReport)
+        pendingSummaryRefresh = Task { [weak self, snapshot, siteReport, vitals, propertyReports, backlinks, sitemap] in
+            let summaries = await Task.detached(priority: .utility) {
+                (
+                    IssueBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals, sitemap: sitemap),
+                    OverviewBuilder.appendingBacklinks(
+                        to: OverviewBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: vitals, gscPropertyReports: propertyReports, gscIndexingRisk: indexingRisk, sitemap: sitemap),
+                        records: snapshot,
+                        report: backlinks
+                    )
+                )
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.issues = summaries.0
+            self.overview = summaries.1
+            self.pendingSummaryRefresh = nil
+        }
+    }
+
+    private func gscIndexingRisk(for records: [CrawlRecord], report: GSCSiteReport?) -> GSCIndexingRisk? {
+        let history = ProjectJournalStore.shared.indexingSnapshots(startURL: startText)
+        return GSCIndexingRiskDetector.evaluate(report: report, records: records, history: history)
     }
 
     /// Issue building scans the complete result set and can be expensive on
@@ -661,13 +708,15 @@ final class CrawlViewModel: ObservableObject {
         // with an older snapshot.
         pendingSummaryRefresh?.cancel()
         pendingSummaryRefresh = nil
+        let indexingRisk = gscIndexingRisk(for: snapshot, report: gscSiteReport)
         Task { [weak self, snapshot, startURL] in
             let started = Date()
             let siteReport = self?.gscSiteReport
             let coreWebVitalsReport = self?.gscCoreWebVitalsReport
             let propertyReports = self?.gscPropertyReports
+            let sitemap = self?.auditReport?.sitemap
             let summaries = await Task.detached(priority: .utility) {
-                (IssueBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: coreWebVitalsReport), OverviewBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: coreWebVitalsReport, gscPropertyReports: propertyReports))
+                (IssueBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: coreWebVitalsReport, sitemap: sitemap), OverviewBuilder.make(snapshot, gscSiteReport: siteReport, gscCoreWebVitalsReport: coreWebVitalsReport, gscPropertyReports: propertyReports, gscIndexingRisk: indexingRisk, sitemap: sitemap))
             }.value
             guard let self,
                   self.state == .finished,
@@ -677,7 +726,8 @@ final class CrawlViewModel: ObservableObject {
             // still running. Use the latest records here so GSC counters are
             // not overwritten with the old all-zero snapshot.
             let latestRecords = self.records
-            self.overview = OverviewBuilder.appendingBacklinks(to: OverviewBuilder.make(latestRecords, gscSiteReport: self.gscSiteReport, gscCoreWebVitalsReport: self.gscCoreWebVitalsReport, gscPropertyReports: self.gscPropertyReports), records: latestRecords, report: self.backlinkReport)
+            let latestRisk = self.gscIndexingRisk(for: latestRecords, report: self.gscSiteReport)
+            self.overview = OverviewBuilder.appendingBacklinks(to: OverviewBuilder.make(latestRecords, gscSiteReport: self.gscSiteReport, gscCoreWebVitalsReport: self.gscCoreWebVitalsReport, gscPropertyReports: self.gscPropertyReports, gscIndexingRisk: latestRisk, sitemap: self.auditReport?.sitemap), records: latestRecords, report: self.backlinkReport)
             ProjectJournalStore.shared.updateIssueCounters(startURL: startURL, issues: summaries.0)
             AutomationBridge.logPerformance(site: startURL, stage: "final-issue-aggregation", duration: Date().timeIntervalSince(started), urlCount: snapshot.count)
         }
@@ -693,7 +743,7 @@ final class CrawlViewModel: ObservableObject {
         aiAuditReport = nil; customAnalyses = []; aiAuditRunning = false; aiAuditStage = .notStarted
         backlinkReport = nil; backlinkProgress = 0; backlinkTotal = 0; backlinkMessage = ""
         backlinkSourceDetails = []; backlinkHistory = []; referringDomainDetails = []
-        overviewSelectionName = nil; overviewSelectionIDs = []; overviewSelectionExternalURLs = []; overviewSelectionImageItems = []; issueSelection = nil
+        overviewSelectionName = nil; overviewSelectionSection = nil; overviewSelectionIDs = []; overviewSelectionExternalURLs = []; overviewSelectionImageItems = []; issueSelection = nil
     }
     func selectIssue(_ issue: Issue) { issueSelection = issue }
     func clearIssueSelection() { issueSelection = nil }
@@ -775,11 +825,13 @@ final class CrawlViewModel: ObservableObject {
             ahrefsSourceStats = BacklinkSourceStats()
             ubersuggestSourceStats = BacklinkSourceStats()
             gscSourceStats = BacklinkSourceStats()
+            dataForSEOSourceStats = BacklinkSourceStats()
             ahrefsProfileClassifying = false
             ubersuggestProfileClassifying = false
             gscProfileClassifying = false
         }
         gscBacklinkImport = GSCBacklinkImportService.load(target: target)
+        bingBacklinkImport = BingWebmasterBacklinkService.load(target: target)
         ahrefsBacklinkImport = AhrefsBacklinkService.load(target: target)
         ubersuggestBacklinkImport = UbersuggestBacklinkService.load(target: target)
     }
@@ -913,7 +965,9 @@ final class CrawlViewModel: ObservableObject {
     /// Explicit actions only: Ahrefs and Ubersuggest API/MCP queries can
     /// consume the user's provider quota, so a routine site crawl never fires
     /// them implicitly. Their cached snapshots remain available for charts.
-    func loadAhrefsReferringDomains() {
+    /// Downloads a raw Ahrefs backlink backup, then derives donor aggregation
+    /// locally from the saved rows. `limit` protects the monthly export quota.
+    func loadAhrefsReferringDomains(limit: Int = 500) {
         guard state != .crawling, state != .paused,
               !ahrefsComparisonRunning, !startText.isEmpty else { return }
         guard AhrefsKeychain.isConfigured else {
@@ -923,12 +977,12 @@ final class CrawlViewModel: ObservableObject {
         }
         ahrefsComparisonRunning = true
         ahrefsComparisonProgress = 0; ahrefsComparisonTotal = 1
-        ahrefsComparisonMessage = "Requesting referring domains…"
-        backlinkMessage = "Loading referring domains from Ahrefs…"
+        ahrefsComparisonMessage = "Requesting up to \(limit) raw backlinks…"
+        backlinkMessage = "Loading raw backlink backup from Ahrefs…"
         let target = startText
         Task { [weak self] in
             do {
-                let result = try await AhrefsBacklinkService.referringDomains(target: target) { progress in
+                let result = try await AhrefsBacklinkService.backlinks(target: target, maximum: limit) { progress in
                     await MainActor.run {
                         self?.ahrefsComparisonProgress = progress.completed
                         self?.ahrefsComparisonTotal = max(progress.total, progress.completed, 1)
@@ -940,8 +994,8 @@ final class CrawlViewModel: ObservableObject {
                     self.ahrefsBacklinkImport = result
                     self.ahrefsComparisonRunning = false
                     self.ahrefsComparisonProgress = 1
-                    self.ahrefsComparisonMessage = "Loaded \(result.domains.count) donor domains"
-                    self.backlinkMessage = "Loaded \(result.domains.count) Ahrefs referring domains for comparison."
+                    self.ahrefsComparisonMessage = "Saved \(result.links.count) raw links · \(result.domains.count) donor domains"
+                    self.backlinkMessage = "Saved \(result.links.count) raw Ahrefs backlinks; donor groups are calculated locally."
                     ProjectJournalStore.shared.updateBacklinkProviderCounts(startURL: target, ahrefs: result.linkCount)
                     self.beginDonorProfile(
                         .ahrefs,
@@ -994,6 +1048,40 @@ final class CrawlViewModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run { self?.ubersuggestComparisonRunning = false; self?.ubersuggestComparisonMessage = "Failed: \(error.localizedDescription)"; self?.backlinkMessage = "Ubersuggest comparison data unavailable: \(error.localizedDescription)" }
+            }
+        }
+    }
+    func loadBingBacklinks() {
+        guard state != .crawling, state != .paused, !bingComparisonRunning, !startText.isEmpty else { return }
+        bingComparisonRunning = true
+        bingComparisonProgress = 0; bingComparisonTotal = 1
+        bingComparisonMessage = "Requesting exact backlink rows…"
+        backlinkMessage = "Loading exact backlink URLs and anchors from Bing Webmaster…"
+        let target = startText
+        Task { [weak self] in
+            do {
+                let result = try await BingWebmasterBacklinkService.backlinks(target: target) { completed, total, message in
+                    await MainActor.run {
+                        self?.bingComparisonProgress = completed
+                        self?.bingComparisonTotal = max(total, 1)
+                        self?.bingComparisonMessage = message
+                    }
+                }
+                await MainActor.run {
+                    guard let self, self.startText == target else { return }
+                    self.bingBacklinkImport = result
+                    self.bingComparisonRunning = false
+                    self.bingComparisonProgress = result.links.count
+                    self.bingComparisonTotal = max(result.links.count, 1)
+                    self.bingComparisonMessage = "Loaded \(result.links.count) exact backlink rows"
+                    self.backlinkMessage = "Loaded \(result.links.count) Bing Webmaster backlinks with source URLs and anchors."
+                }
+            } catch {
+                await MainActor.run {
+                    self?.bingComparisonRunning = false
+                    self?.bingComparisonMessage = "Failed: \(error.localizedDescription)"
+                    self?.backlinkMessage = "Bing Webmaster data unavailable: \(error.localizedDescription)"
+                }
             }
         }
     }
@@ -1062,6 +1150,7 @@ final class CrawlViewModel: ObservableObject {
                 let classified = await HreflangDonorInspector.inspect(result, target: target)
                 await MainActor.run {
                     self?.backlinkSourceDetails = classified
+                    self?.dataForSEOSourceStats = BacklinkSourceStats.dataForSEO(classified)
                     self?.backlinkHistory = history
                     self?.backlinkDrilldownRunning = false
                     self?.dataForSEOProfileClassifying = false
@@ -1309,7 +1398,7 @@ final class CrawlViewModel: ObservableObject {
                 let returned = result.returnLinkTargets.sorted().prefix(3).joined(separator: ", ")
                 return "\(result.source.absoluteString) → \(result.target.absoluteString) | return set: \(returned)"
             }, updatedAt: Date()))
-            await MainActor.run { self.auditReport = report; self.auditRunning = false }
+            await MainActor.run { self.auditReport = report; self.auditRunning = false; self.refreshSummariesNow() }
         }
     }
     func runAIAudit(userBrief: AIAuditBrief = .init()) {
@@ -1842,7 +1931,7 @@ enum IssueBuilder {
         return path == "/xmlrpc.php" || path.hasSuffix("/index.php")
     }
 
-    static func make(_ records: [CrawlRecord], gscSiteReport: GSCSiteReport? = nil, gscCoreWebVitalsReport: GSCCoreWebVitalsReport? = nil) -> [Issue] {
+    static func make(_ records: [CrawlRecord], gscSiteReport: GSCSiteReport? = nil, gscCoreWebVitalsReport: GSCCoreWebVitalsReport? = nil, sitemap: SitemapAudit? = nil) -> [Issue] {
         func issue(_ name: String, _ type: String, _ priority: String, _ test: (CrawlRecord) -> Bool) -> Issue? { let ids = Set(records.filter(test).map(\.id)); return ids.isEmpty ? nil : Issue(name: name, type: type, priority: priority, urlIDs: ids) }
         func indexable(_ record: CrawlRecord) -> Bool { record.indexability == "Indexable" }
         func finalHTTPFailure(_ record: CrawlRecord) -> Bool {
@@ -1947,6 +2036,18 @@ enum IssueBuilder {
                 result.append(Issue(name: "GSC Core Web Vitals · \(metric.group): \(metric.label)", type: "Warning", priority: priority, urlIDs: ids, externalURLs: metric.examples, reportedCount: metric.count))
             }
         }
+        if let sitemap, sitemap.error.isEmpty {
+            func sitemapIssue(_ name: String, _ urls: [String]) {
+                guard !urls.isEmpty else { return }
+                result.append(Issue(name: name, type: "Warning", priority: "Medium", urlIDs: [], externalURLs: urls, reportedCount: urls.count))
+            }
+            sitemapIssue("Sitemap.xml: URLs absent from crawl", sitemap.notCrawled)
+            sitemapIssue("Sitemap.xml: redirects (3xx)", sitemap.checks.filter { (($0.status ?? 0) / 100) == 3 }.map { $0.url.absoluteString })
+            sitemapIssue("Sitemap.xml: client errors (4xx)", sitemap.checks.filter { (($0.status ?? 0) / 100) == 4 }.map { $0.url.absoluteString })
+            sitemapIssue("Sitemap.xml: server errors (5xx)", sitemap.checks.filter { (($0.status ?? 0) / 100) == 5 }.map { $0.url.absoluteString })
+            let missing = records.filter { $0.isSEOPage && !$0.inSitemap }.map { $0.url.absoluteString }
+            sitemapIssue("Sitemap.xml: crawl URLs missing from sitemap", missing)
+        }
         return result
     }
 }
@@ -1954,10 +2055,11 @@ enum IssueBuilder {
 enum OverviewBuilder {
     static func appendingBacklinks(to overview: [OverviewItem], records: [CrawlRecord], report: BacklinkReport?) -> [OverviewItem] {
         let gsc = overview.filter { $0.name == "GSC API" || $0.name == "GSC LIVE" }
-        let regular = overview.filter { $0.name != "GSC API" && $0.name != "GSC LIVE" }
-        return regular + BacklinkOverviewBuilder.make(records, report: report) + gsc
+        let sitemap = overview.filter { $0.name == "Sitemap.xml" }
+        let regular = overview.filter { $0.name != "GSC API" && $0.name != "GSC LIVE" && $0.name != "Sitemap.xml" }
+        return regular + BacklinkOverviewBuilder.make(records, report: report) + gsc + sitemap
     }
-    static func make(_ records: [CrawlRecord], gscSiteReport: GSCSiteReport? = nil, gscCoreWebVitalsReport: GSCCoreWebVitalsReport? = nil, gscPropertyReports: GSCChromePropertyReports? = nil) -> [OverviewItem] {
+    static func make(_ records: [CrawlRecord], gscSiteReport: GSCSiteReport? = nil, gscCoreWebVitalsReport: GSCCoreWebVitalsReport? = nil, gscPropertyReports: GSCChromePropertyReports? = nil, gscIndexingRisk: GSCIndexingRisk? = nil, sitemap: SitemapAudit? = nil) -> [OverviewItem] {
         let html = records.filter(\.isSEOPage)
         let wordPressPages = html.filter { $0.cmsName == "WordPress" }
         // Page-content recommendations only apply to indexable documents. A
@@ -2041,6 +2143,20 @@ enum OverviewBuilder {
             let rows = site.metrics.map { metric in OverviewItem(name: metric.label, urlIDs: matching(metric), denominator: max(1, site.total), displayCount: metric.count) }
             liveGSCItems.append(OverviewItem(name: "Page Indexing", urlIDs: Set(rows.flatMap(\.urlIDs)), denominator: max(1, site.total), children: rows, displayCount: site.total))
         }
+        if let risk = gscIndexingRisk {
+            var rows = [
+                OverviewItem(name: "Not indexed · current", urlIDs: [], denominator: 0, valueText: risk.currentShareText),
+                OverviewItem(name: "Not indexed growth · 7 days", urlIDs: [], denominator: 0, valueText: GSCIndexingRisk.growthText(risk.weekGrowth)),
+                OverviewItem(name: "Not indexed growth · 30 days", urlIDs: [], denominator: 0, valueText: GSCIndexingRisk.growthText(risk.monthGrowth)),
+                OverviewItem(name: "Canonical variants checked", urlIDs: [], denominator: 0, valueText: risk.canonicalSampleCount > 0 ? "\(risk.isolatedCanonicalCount) / \(risk.canonicalSampleCount) absent from crawl" : "No canonical URL sample")
+            ]
+            if risk.possibleInjection {
+                rows.append(OverviewItem(name: "Possible unwanted page injection", urlIDs: [], denominator: 0, valueText: "Rapid non-indexed growth and isolated canonical URLs. Check before treating it as a breach: a new catalogue or section can look the same."))
+            } else if risk.rapidGrowth {
+                rows.append(OverviewItem(name: "Rapid growth needs review", urlIDs: [], denominator: 0, valueText: "The non-indexed population rose quickly. Review the canonical-variant URLs and recent site releases."))
+            }
+            liveGSCItems.append(OverviewItem(name: "Indexing anomaly watch", urlIDs: [], denominator: 0, children: rows))
+        }
         if let core = gscCoreWebVitalsReport {
             let matching: (GSCCoreWebVitalsReport.Metric) -> Set<UUID> = { metric in
                 Set(records.filter { record in metric.examples.contains { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == record.url.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) } }.map(\.id))
@@ -2106,6 +2222,23 @@ enum OverviewBuilder {
         result.append(gscAPIOverview)
         if !liveGSCItems.isEmpty {
             result.append(OverviewItem(name: "GSC LIVE", urlIDs: Set(liveGSCItems.flatMap(\.urlIDs)), denominator: 0, children: liveGSCItems))
+        }
+        if let sitemap, sitemap.error.isEmpty {
+            let sitemapRecords = records.filter(\.inSitemap)
+            func checkedURLs(_ family: Int) -> [String] { sitemap.checks.filter { (($0.status ?? 0) / 100) == family }.map { $0.url.absoluteString } }
+            func checkedIDs(_ family: Int) -> Set<UUID> { Set(sitemapRecords.filter { (($0.statusCode ?? 0) / 100) == family || (family == 3 && $0.hasRedirect) }.map(\.id)) }
+            let notInSitemap = records.filter { $0.isSEOPage && !$0.inSitemap }
+            let outsideCrawl = sitemap.notCrawled.sorted()
+            let sitemapRows = [
+                OverviewItem(name: "URLs in sitemap", urlIDs: Set(sitemapRecords.map(\.id)), denominator: max(1, sitemap.urls.count), displayCount: sitemap.urls.count),
+                OverviewItem(name: "Missing from sitemap", urlIDs: Set(notInSitemap.map(\.id)), denominator: max(1, records.count)),
+                OverviewItem(name: "Redirects in sitemap (3xx)", urlIDs: checkedIDs(3), denominator: max(1, sitemap.urls.count), displayCount: checkedURLs(3).count, externalURLs: checkedURLs(3)),
+                OverviewItem(name: "Client errors in sitemap (4xx)", urlIDs: checkedIDs(4), denominator: max(1, sitemap.urls.count), displayCount: checkedURLs(4).count, externalURLs: checkedURLs(4)),
+                OverviewItem(name: "Server errors in sitemap (5xx)", urlIDs: checkedIDs(5), denominator: max(1, sitemap.urls.count), displayCount: checkedURLs(5).count, externalURLs: checkedURLs(5)),
+                OverviewItem(name: "URLs in sitemap absent from crawl", urlIDs: [], denominator: max(1, sitemap.urls.count), displayCount: outsideCrawl.count, externalURLs: outsideCrawl),
+                OverviewItem(name: "Isolated sitemap pages", urlIDs: Set(sitemapRecords.filter { $0.depth > 0 && $0.inlinks == 0 }.map(\.id)), denominator: max(1, sitemap.urls.count))
+            ]
+            result.append(OverviewItem(name: "Sitemap.xml", urlIDs: Set(sitemapRecords.map(\.id)), denominator: max(1, sitemap.urls.count), children: sitemapRows))
         }
         return result
     }

@@ -50,6 +50,9 @@ struct CrawlSettings: Sendable, Codable {
     var enableGSCChromeReports = true
     var enableDataForSEO = true
     var enableGSCBacklinkSync = true
+    /// Direct unless a project selects a Decodo country. Credentials stay in
+    /// the global protected proxy settings, never in project JSON.
+    var proxyCountryCode = "DIRECT"
     /// Runtime-only project credential. ProjectJournal never serializes it;
     /// the value is copied from Keychain immediately before a project crawl.
     var xBDAuditToken: String? = nil
@@ -127,6 +130,10 @@ struct CrawlRecord: Identifiable, Hashable, Sendable {
     var statusCode: Int?
     var redirectURL: URL?
     var redirectChain: [URL] = []
+    /// HTTP responses that moved the request before the final response.  This
+    /// is kept separately from `statusCode`, which is intentionally the final
+    /// response used for parsing the destination document.
+    var redirectStatusCodes: [Int] = []
     var redirectSources: [URL] = []
     /// Internal HTML pages that referenced this URL during the current crawl.
     /// This makes an error report actionable: it shows where to fix the link.
@@ -331,7 +338,7 @@ struct Issue: Identifiable, Hashable, Sendable { let id = UUID(); let name: Stri
     var count: Int { reportedCount ?? max(urlIDs.count, externalURLs.count) }
 }
 
-struct OverviewItem: Identifiable, Hashable, Sendable { let id = UUID(); let name: String; let urlIDs: Set<UUID>; var denominator: Int; var children: [OverviewItem] = []; var displayCount: Int? = nil; var valueText: String? = nil; var imageItems: [OverviewImageItem] = []
+struct OverviewItem: Identifiable, Hashable, Sendable { let id = UUID(); let name: String; let urlIDs: Set<UUID>; var denominator: Int; var children: [OverviewItem] = []; var displayCount: Int? = nil; var valueText: String? = nil; var imageItems: [OverviewImageItem] = []; var externalURLs: [String] = []
     var count: Int { displayCount ?? (imageItems.isEmpty ? urlIDs.count : imageItems.count) }
     var outlineChildren: [OverviewItem]? { children.isEmpty ? nil : children }
 }

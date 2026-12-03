@@ -1,4 +1,5 @@
 import SwiftUI
+import Foundation
 
 @main
 struct ShareSpiderApp: App {
@@ -19,6 +20,13 @@ struct ShareSpiderApp: App {
                 } else {
                     LicenseGateView(licence: licence).frame(minWidth: 560, minHeight: 520)
                 }
+            }
+            .task {
+                // A repeatable integration test: it deliberately goes through
+                // the same extractor and persistent store as the UI button.
+                guard CommandLine.arguments.contains("--semantic-triples-test") else { return }
+                await SEOTextSemanticTriplesIntegrationTest.run()
+                NSApp.terminate(nil)
             }
         }
         .windowStyle(.automatic)

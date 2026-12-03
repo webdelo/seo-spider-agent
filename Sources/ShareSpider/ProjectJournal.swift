@@ -129,6 +129,9 @@ struct ProjectRun: Identifiable, Codable, Hashable {
 
 struct SEOProject: Identifiable, Codable, Hashable {
     var id = UUID(); var name: String; var startURL: String; var kind: ProjectKind; var runs: [ProjectRun] = []
+    /// Direct by default; this value selects the country-specific Decodo
+    /// gateway credentials only for this project.
+    var proxyCountryCode = "DIRECT"
     /// A local, daily time for a regular check. Nil means a one-time/manual project.
     var regularCheckTime: Date? = nil
     var lastRegularRunAt: Date? = nil
@@ -156,6 +159,8 @@ final class ProjectJournalStore: ObservableObject {
         file = directory.appendingPathComponent("projects-journal.json")
         if let data = try? Data(contentsOf: file), let values = try? JSONDecoder().decode([SEOProject].self, from: data) { projects = values }
         mergeCanonicalDuplicates()
+        restoreProjectsFromCrawlHistoryIfNeeded()
+        hydrateCachedGSCPropertyReports()
         if let pendingImport = AutomationBridge.consumePendingProjectImport() ?? UserDefaults.standard.string(forKey: Self.pendingImportDefaultsKey), !pendingImport.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             _ = importProjects(from: pendingImport)
             UserDefaults.standard.removeObject(forKey: Self.pendingImportDefaultsKey)
@@ -180,6 +185,11 @@ final class ProjectJournalStore: ObservableObject {
     func remove(_ project: SEOProject) {
         ProjectAuditTokenStore.delete(projectID: project.id)
         projects.removeAll { $0.id == project.id }
+        save()
+    }
+    func updateProxyCountry(projectID: UUID, countryCode: String) {
+        guard let index = projects.firstIndex(where: { $0.id == projectID }) else { return }
+        projects[index].proxyCountryCode = countryCode.uppercased()
         save()
     }
     func record(startURL: String, records: [CrawlRecord], issues: [Issue]) {
@@ -355,6 +365,17 @@ final class ProjectJournalStore: ObservableObject {
         projects[projectIndex].runs[runIndex].searchConsole?.coreWebVitalsReport = report
         save()
     }
+    /// Page Indexing snapshots are property-wide Google data. Expose only the
+    /// headline totals for trend calculations; detailed URL lists remain in
+    /// the individual run and are never re-used as a crawl result.
+    func indexingSnapshots(startURL: String) -> [GSCIndexingSnapshot] {
+        guard let project = projects.first(where: { canonicalProjectKey($0.startURL) == canonicalProjectKey(startURL) }) else { return [] }
+        return project.runs.compactMap { run in
+            guard let report = run.searchConsole?.siteReport else { return nil }
+            let snapshot = GSCIndexingSnapshot(date: run.date, indexed: report.count("indexed"), notIndexed: report.count("not-indexed"))
+            return snapshot.total > 0 ? snapshot : nil
+        }.sorted { $0.date < $1.date }
+    }
     func updateGSCPropertyReports(startURL: String, report: GSCChromePropertyReports) {
         guard let projectIndex = index(for: startURL), let runIndex = projects[projectIndex].runs.indices.last else { return }
         objectWillChange.send()
@@ -457,6 +478,52 @@ final class ProjectJournalStore: ObservableObject {
         guard merged.count != projects.count else { return }
         projects = merged
         save()
+    }
+    /// A previous local build replaced the small project index while the
+    /// per-crawl archives remained intact in Downloads. Recreate the missing
+    /// project cards from those archives without claiming that unavailable
+    /// historical counters were collected. This runs only when the index is
+    /// clearly incomplete, and never removes an existing project or run.
+    private func restoreProjectsFromCrawlHistoryIfNeeded() {
+        guard projects.count <= 1 else { return }
+        let crawls = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Downloads/ShareSpider Crawls", isDirectory: true)
+        guard let folders = try? FileManager.default.contentsOfDirectory(at: crawls, includingPropertiesForKeys: nil) else { return }
+        struct ArchivedRun: Decodable { var startURL: String; var createdAt: TimeInterval? }
+        var restored = 0
+        for folder in folders {
+            let runURL = folder.appendingPathComponent("run.json")
+            guard let data = try? Data(contentsOf: runURL),
+                  let archived = try? JSONDecoder().decode(ArchivedRun.self, from: data),
+                  !archived.startURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let key = canonicalProjectKey(archived.startURL)
+            guard !projects.contains(where: { canonicalProjectKey($0.startURL) == key }) else { continue }
+            let title = URL(string: archived.startURL)?.host ?? archived.startURL
+            let date = archived.createdAt.map { Date(timeIntervalSinceReferenceDate: $0) } ?? Date()
+            projects.append(SEOProject(name: title, startURL: archived.startURL, kind: .oneTime, runs: [ProjectRun(date: date)]))
+            restored += 1
+        }
+        guard restored > 0 else { return }
+        projects.sort { ($0.latestRun?.date ?? .distantPast) > ($1.latestRun?.date ?? .distantPast) }
+        save()
+    }
+    /// Chrome-derived reports are property-wide and may finish just after the
+    /// crawl run has been recorded. Persist an already downloaded report into
+    /// the latest matching journal row on the next launch, so a restart can
+    /// never make a successful Chrome import invisible in Projects.
+    private func hydrateCachedGSCPropertyReports() {
+        var changed = false
+        for index in projects.indices {
+            guard let runIndex = projects[index].runs.indices.last,
+                  projects[index].runs[runIndex].searchConsole?.propertyReports?.isCurrent != true,
+                  let report = GSCChromePropertyReports.load(target: projects[index].startURL) else { continue }
+            if projects[index].runs[runIndex].searchConsole == nil {
+                projects[index].runs[runIndex].searchConsole = JournalSearchConsoleSummary()
+            }
+            projects[index].runs[runIndex].searchConsole?.propertyReports = report
+            changed = true
+        }
+        if changed { save() }
     }
     private func save() { if let data = try? JSONEncoder().encode(projects) { try? data.write(to: file, options: .atomic) } }
     private func secondsSinceMidnight(_ date: Date) -> Int {

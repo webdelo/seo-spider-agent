@@ -134,8 +134,9 @@ enum SitemapLoader {
 
 final class CrawlRedirectObserver: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let authorization: ProjectAuditAuthorization?
+    private let proxy: DecodoRuntimeProxy?
     var chain: [URL] = []; var codes: [Int] = []
-    init(authorization: ProjectAuditAuthorization? = nil) { self.authorization = authorization }
+    init(authorization: ProjectAuditAuthorization? = nil, proxy: DecodoRuntimeProxy? = nil) { self.authorization = authorization; self.proxy = proxy }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         codes.append(response.statusCode)
         if let u = request.url { chain.append(u) }
@@ -150,16 +151,27 @@ final class CrawlRedirectObserver: NSObject, URLSessionTaskDelegate, @unchecked 
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
         responseBodyBytesReceived = metrics.transactionMetrics.reduce(0) { $0 + Int($1.countOfResponseBodyBytesReceived) }
     }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod == "NSURLAuthenticationMethodHTTPProxy", let proxy {
+            completionHandler(.useCredential, URLCredential(user: proxy.username, password: proxy.password, persistence: .none))
+        } else { completionHandler(.performDefaultHandling, nil) }
+    }
 }
 
 /// Keeps X-BD-Audit scoped when robots, sitemaps or static resources redirect.
 /// These sessions do not need the crawl metrics collected above.
 final class ProjectAuditRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let authorization: ProjectAuditAuthorization?
-    init(authorization: ProjectAuditAuthorization?) { self.authorization = authorization }
+    private let proxy: DecodoRuntimeProxy?
+    init(authorization: ProjectAuditAuthorization?, proxy: DecodoRuntimeProxy? = nil) { self.authorization = authorization; self.proxy = proxy }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         var redirected = request
         authorization?.apply(to: &redirected)
         completionHandler(redirected)
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod == "NSURLAuthenticationMethodHTTPProxy", let proxy {
+            completionHandler(.useCredential, URLCredential(user: proxy.username, password: proxy.password, persistence: .none))
+        } else { completionHandler(.performDefaultHandling, nil) }
     }
 }

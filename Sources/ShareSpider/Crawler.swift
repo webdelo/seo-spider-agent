@@ -363,19 +363,32 @@ final class SpiderCrawler: @unchecked Sendable {
             "Accept-Language": "en-US,en;q=0.9"
         ]
         configuration.httpAdditionalHeaders = requestHeaders
+        let proxy: DecodoRuntimeProxy?
+        switch DecodoProxy.runtime(countryCode: settings.proxyCountryCode) {
+        case .success(let value):
+            proxy = value
+            DecodoProxy.apply(proxy, to: configuration)
+        case .failure(let error):
+            var failed = CrawlRecord(url: seeds.first ?? URL(string: "https://invalid.local")!)
+            failed.error = error.message
+            failed.verificationResult = "Proxy configuration error"
+            await onRecord(failed)
+            await onQueue(0)
+            return
+        }
         let auditAuthorization = ProjectAuditAuthorization(token: settings.xBDAuditToken, rootHost: rootHost, includeSubdomains: settings.crawlSubdomains)
-        let session = URLSession(configuration: configuration)
+        let session = URLSession(configuration: configuration, delegate: proxy.map { DecodoProxyAuthenticationDelegate(proxy: $0) }, delegateQueue: nil)
         let preflightConfiguration = configuration.copy() as! URLSessionConfiguration
         preflightConfiguration.timeoutIntervalForRequest = min(settings.timeout, 5)
         preflightConfiguration.timeoutIntervalForResource = min(settings.timeout, 12)
-        let preflightSession = URLSession(configuration: preflightConfiguration, delegate: ProjectAuditRedirectDelegate(authorization: auditAuthorization), delegateQueue: nil)
+        let preflightSession = URLSession(configuration: preflightConfiguration, delegate: ProjectAuditRedirectDelegate(authorization: auditAuthorization, proxy: proxy), delegateQueue: nil)
         // Page Weight is deliberately a separate, low-priority network pool.
         // Sharing the HTML session let a burst of image/CSS HEAD requests occupy
         // every host connection and reduce the crawler to a fraction of its rate.
         let resourceConfiguration = configuration.copy() as! URLSessionConfiguration
         resourceConfiguration.httpMaximumConnectionsPerHost = 4
         resourceConfiguration.timeoutIntervalForRequest = min(settings.timeout, 8)
-        let resourceSession = URLSession(configuration: resourceConfiguration, delegate: ProjectAuditRedirectDelegate(authorization: auditAuthorization), delegateQueue: nil)
+        let resourceSession = URLSession(configuration: resourceConfiguration, delegate: ProjectAuditRedirectDelegate(authorization: auditAuthorization, proxy: proxy), delegateQueue: nil)
         let resourceCache = ResourceMeasurementCache(limit: 4)
         // Keep HTTP at the configured rate, but cap expensive DOM construction
         // independently. Two concurrent parses are enough to keep CPU busy on
@@ -557,7 +570,8 @@ final class SpiderCrawler: @unchecked Sendable {
         var result = CrawlRecord(url: url, kind: HTMLAnalyzer.isInternal(url, rootHost: rootHost, subdomains: settings.crawlSubdomains) ? .internalURL : .external, depth: depth)
         do {
             let authorization = ProjectAuditAuthorization(token: settings.xBDAuditToken, rootHost: rootHost, includeSubdomains: settings.crawlSubdomains)
-            let observer = CrawlRedirectObserver(authorization: authorization)
+            let proxy = (try? DecodoProxy.runtime(countryCode: settings.proxyCountryCode).get()) ?? nil
+            let observer = CrawlRedirectObserver(authorization: authorization, proxy: proxy)
             let redirectSession = URLSession(configuration: session.configuration, delegate: observer, delegateQueue: nil)
             defer { redirectSession.invalidateAndCancel() }
             let fetched: (Data, URLResponse)
@@ -633,6 +647,7 @@ final class SpiderCrawler: @unchecked Sendable {
                         result.redirectSources = [url]
                         result.redirectURL = finalURL
                         result.redirectChain = [url] + observer.chain
+                        result.redirectStatusCodes = observer.codes
                     }
                 }
                 for header in ["Strict-Transport-Security", "Content-Security-Policy", "X-Frame-Options", "X-Content-Type-Options"] { if let value = http.value(forHTTPHeaderField: header) { result.securityHeaders[header] = value } }
@@ -731,6 +746,10 @@ final class SpiderCrawler: @unchecked Sendable {
                 result.redirectSources = [url]
                 result.redirectURL = finalURL
                 result.redirectChain = [url, finalURL]
+                // CDP gives us the final response but not the intermediate
+                // network events. Mark the observed move explicitly rather
+                // than presenting the destination's 200 as the redirect.
+                result.redirectStatusCodes = [301]
             }
         }
         if check.succeeded, check.hasParseableHTML {

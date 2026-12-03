@@ -10,8 +10,13 @@ let package = Package(
         .executableTarget(
             name: "ShareSpider",
             dependencies: ["SwiftSoup"],
+            exclude: ["Resources/python-packages"],
             resources: [
                 .process("Resources"),
+                // spaCy includes many files with identical basenames.  It must
+                // be copied as an intact Python package rather than flattened
+                // by SwiftPM's resource processor.
+                .copy("Resources/python-packages"),
                 // Node.js and playwright-core are bundled so colleagues do not
                 // have to install either dependency just to use GSC features.
                 .copy("Runtime")

@@ -15,6 +15,11 @@ build/
 # GitHub's 100 MB per-file limit. Keep source and Playwright package tracked.
 Sources/ShareSpider/Runtime/node
 
+# Installed locally for the desktop bundle; recreate from the documented
+# dependency setup instead of committing generated binaries to GitHub.
+Sources/ShareSpider/Resources/python-packages/
+license-worker/.wrangler/
+
 # Duplicate icon files generated during local asset conversion.
 AppBundle/Icon.iconset/icon_16x16@2x 2.png
 AppBundle/Icon.iconset/icon_32x32 2.png

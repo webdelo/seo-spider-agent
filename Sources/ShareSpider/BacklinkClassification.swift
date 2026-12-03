@@ -184,31 +184,61 @@ enum BacklinkClassifier {
 /// A confirmed hreflang link to the target makes the classification evidence-
 /// based instead of relying solely on a matching domain name.
 enum HreflangDonorInspector {
+    /// This is a confirmation signal, not a prerequisite for importing a
+    /// backlink profile.  A link network can contain thousands of same-name
+    /// donor pages; probing all of them at once used to create thousands of
+    /// simultaneous requests and starve the app's UI.
+    private static let maximumDomainsToProbe = 60
+    private static let concurrentProbes = 4
+
     static func inspect(_ sources: [BacklinkSourceDetail], target: String) async -> [BacklinkSourceDetail] {
         guard let targetHost = URL(string: target)?.host?.lowercased() else { return sources }
-        let candidateIDs = Set(sources.enumerated().compactMap { index, source in
-            sameNameDifferentZone(source.sourceDomain, targetHost) ? index : nil
-        })
-        guard !candidateIDs.isEmpty else { return sources }
-        let session = URLSession(configuration: .ephemeral)
-        return await withTaskGroup(of: (Int, Bool).self, returning: [BacklinkSourceDetail].self) { group in
-            for index in candidateIDs {
-                let source = sources[index]
-                group.addTask {
-                    guard let url = URL(string: source.sourceURL) else { return (index, false) }
-                    var request = URLRequest(url: url); request.timeoutInterval = 8
-                    guard let (data, _) = try? await session.data(for: request), let html = String(data: data, encoding: .utf8), let doc = try? SwiftSoup.parse(html, url.absoluteString) else { return (index, false) }
-                    let hrefs = (try? doc.select("link[hreflang][href]").array().map { try $0.absUrl("href") }) ?? []
-                    return (index, hrefs.contains { URL(string: $0)?.host?.lowercased() == targetHost })
-                }
-            }
-            var updated = sources
-            for await (index, linked) in group {
-                updated[index].relatedDomainZone = true
-                updated[index].hreflangLinksToTarget = linked
-            }
-            return updated
+        let candidates = sources.enumerated().filter { _, source in
+            !source.isLost && sameNameDifferentZone(source.sourceDomain, targetHost)
         }
+        guard !candidates.isEmpty else { return sources }
+
+        // One representative URL per donor domain is enough to establish this
+        // signal. Prefer the first provider record, then cap the work.
+        var seenDomains = Set<String>()
+        let candidateIDs = candidates.compactMap { index, source -> Int? in
+            let domain = source.sourceDomain.lowercased()
+            return !domain.isEmpty && seenDomains.insert(domain).inserted ? index : nil
+        }.prefix(maximumDomainsToProbe)
+        guard !candidateIDs.isEmpty else { return sources }
+
+        let session = URLSession(configuration: .ephemeral)
+        var verdicts: [Int: Bool] = [:]
+        let ids = Array(candidateIDs)
+        for start in stride(from: 0, to: ids.count, by: concurrentProbes) {
+            if Task.isCancelled { return sources }
+            let batch = ids[start..<min(start + concurrentProbes, ids.count)]
+            let results = await withTaskGroup(of: (Int, Bool).self, returning: [(Int, Bool)].self) { group in
+                for index in batch {
+                    let source = sources[index]
+                    group.addTask {
+                        guard let url = URL(string: source.sourceURL) else { return (index, false) }
+                        var request = URLRequest(url: url); request.timeoutInterval = 6
+                        guard let (data, _) = try? await session.data(for: request), let html = String(data: data, encoding: .utf8), let doc = try? SwiftSoup.parse(html, url.absoluteString) else { return (index, false) }
+                        let hrefs = (try? doc.select("link[hreflang][href]").array().map { try $0.absUrl("href") }) ?? []
+                        return (index, hrefs.contains { URL(string: $0)?.host?.lowercased() == targetHost })
+                    }
+                }
+                var values: [(Int, Bool)] = []
+                for await value in group { values.append(value) }
+                return values
+            }
+            for (index, linked) in results { verdicts[index] = linked }
+        }
+        var updated = sources
+        for (index, linked) in verdicts {
+            let domain = sources[index].sourceDomain.lowercased()
+            for itemIndex in updated.indices where updated[itemIndex].sourceDomain.lowercased() == domain {
+                updated[itemIndex].relatedDomainZone = true
+                updated[itemIndex].hreflangLinksToTarget = linked
+            }
+        }
+        return updated
     }
 
     private static func sameNameDifferentZone(_ source: String, _ target: String) -> Bool {

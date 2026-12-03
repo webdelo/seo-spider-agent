@@ -16,7 +16,29 @@ const status = resolve(String(args.status || 'gsc-property-reports-status.json')
 const metrics = [];
 async function state(message) { await mkdir(dirname(status), { recursive: true }); await writeFile(status, JSON.stringify({ message, updatedAt: new Date().toISOString() })); }
 function resource(value) { const url = new URL(value); url.search = ''; url.hash = ''; return `${url.protocol}//${url.host}/`; }
-function number(value) { return String(value || '').replace(/[\s,]/g, '').replace(/[^0-9.]/g, ''); }
+// GSC abbreviates large values (for example, "1.61K" and "408 тыс.").
+// Keep their real magnitude rather than saving the display mantissa only.
+function number(value) {
+  const raw = String(value || '').replace(/[\u00a0\u202f]/g, ' ').trim();
+  const suffix = raw.match(/(k|thousand|тыс\.?|m|million|млн\.?)\s*$/i)?.[1]?.toLowerCase();
+  const multiplier = /^(k|thousand|тыс)/i.test(suffix || '') ? 1_000 : /^(m|million|млн)/i.test(suffix || '') ? 1_000_000 : 1;
+  let source = raw.replace(/[^0-9.,\s]/g, '').replace(/\s/g, '');
+  if (!source) return '';
+  // A separator followed by exactly three digits is normally a thousands
+  // separator in GSC. Otherwise retain it as the decimal separator.
+  if (source.includes(',') && source.includes('.')) {
+    const decimal = Math.max(source.lastIndexOf(','), source.lastIndexOf('.'));
+    source = source.split('').filter((char, index) => char !== ',' && char !== '.' || index === decimal).join('').replace(',', '.');
+  } else if (/[,.]\d{3}$/.test(source)) {
+    source = source.replace(/[,.]/g, '');
+  } else {
+    source = source.replace(',', '.');
+  }
+  const parsed = Number.parseFloat(source);
+  if (!Number.isFinite(parsed)) return '';
+  const result = parsed * multiplier;
+  return String(Number.isInteger(result) ? result : result);
+}
 function findValue(text, patterns) {
   for (const pattern of patterns) {
     const found = text.match(pattern);
@@ -25,6 +47,11 @@ function findValue(text, patterns) {
   return '';
 }
 function add(group, label, value) { if (value !== '' && value !== undefined && value !== null) metrics.push({ group, label, value: String(value) }); }
+function firstURL(value) {
+  const match = String(value || '').match(/https?:\/\/[^\s<>"'|]+/i);
+  if (!match) return '';
+  try { return new URL(match[0].replace(/[),.;]+$/, '')).toString(); } catch { return ''; }
+}
 async function visit(page, url, label) { await state(`Opening ${label}`); await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 }); await page.waitForTimeout(3500); return await page.locator('body').innerText(); }
 async function tableRows(page, max = 20) {
   return await page.locator('table').evaluateAll((tables, maxRows) => {
@@ -34,6 +61,61 @@ async function tableRows(page, max = 20) {
     }
     return [];
   }, max).catch(() => []);
+}
+async function activateTab(page, labels) {
+  const tabs = page.locator('[role="tab"]');
+  const count = await tabs.count().catch(() => 0);
+  for (let index = 0; index < count; index++) {
+    const tab = tabs.nth(index);
+    const text = (await tab.innerText().catch(() => '')).trim().toLowerCase();
+    if (labels.some(label => text === label || text.includes(label))) {
+      await tab.click().catch(() => {});
+      await page.waitForTimeout(900);
+      return true;
+    }
+  }
+  return false;
+}
+function crawlMetricLabel(text) {
+  const value = String(text || '').toLowerCase();
+  if (/not found|не найдено|\b404\b/.test(value)) return '404 not found';
+  if (/moved permanently|перемещено навсегда|\b301\b/.test(value)) return '301 redirects';
+  if (/found \(302\)|временно перемещено|\b302\b/.test(value)) return '302 redirects';
+  if (/not modified|не изменено|\b304\b/.test(value)) return '304 not modified';
+  if (/page could not be reached|страница недоступна/.test(value)) return 'Page could not be reached';
+  if (/timeout|тайм-?аут|превышено время/.test(value)) return 'Timeout';
+  if (/\b5xx\b|\b500\b|ошибка сервера/.test(value)) return '5xx responses';
+  if (/\b4xx\b|ошибка клиента/.test(value)) return '4xx responses';
+  return '';
+}
+async function crawlDetailLinks(page) {
+  return await page.locator('a[href*="/settings/crawl-stats/drilldown"]').evaluateAll(anchors => anchors.map(anchor => {
+    const container = anchor.closest('[role="row"], li, article, section, div');
+    return { href: anchor.href, context: (container?.innerText || anchor.innerText || '').trim() };
+  }).filter(item => item.href)).catch(() => []);
+}
+async function importCrawlDrilldowns(page, id) {
+  const links = await crawlDetailLinks(page);
+  // The 404 drilldown has a stable response selector. Keep it as a fallback
+  // because it is the most important count and some GSC layouts hide its link
+  // until the response chart is expanded.
+  links.push({
+    href: `https://search.google.com/search-console/settings/crawl-stats/drilldown?resource_id=${id}&response=2`,
+    context: 'Not found (404)'
+  });
+  const visited = new Set();
+  for (const link of links) {
+    if (visited.has(link.href)) continue;
+    visited.add(link.href);
+    const detail = await visit(page, link.href, 'Crawl stats detail');
+    const label = crawlMetricLabel(`${link.context}\n${detail}`);
+    if (!label) continue;
+    const value = findValue(detail, [
+      /Total crawl requests\s*([\d,.\s]+(?:\s*(?:K|thousand|тыс\.?|M|million|млн\.?))?)/i,
+      /Всего запросов[^\d]*([\d,.\s]+(?:\s*(?:тыс\.?|млн\.?|K|M))?)/i
+    ]);
+    if (value) add('Crawl stats', label, value);
+  }
 }
 let browser; let page;
 try {
@@ -45,14 +127,11 @@ try {
   const id = encodeURIComponent(resource(target));
   let body = await visit(page, `https://search.google.com/search-console/settings/crawl-stats?resource_id=${id}`, 'Crawl stats');
   const crawl = [
-    ['Total crawl requests', [/Total crawl requests\s*([\d,. ]+)/i, /Всего запросов[^\d]*([\d,. ]+)/i]],
-    ['Average response time (ms)', [/Average response time[^\d]*([\d,. ]+)/i, /Среднее время ответа[^\d]*([\d,. ]+)/i]],
-    ['301 redirects', [/(?:301)[^\d]*([\d,. ]+)/i]], ['302 redirects', [/(?:302)[^\d]*([\d,. ]+)/i]],
-    ['304 not modified', [/(?:304)[^\d]*([\d,. ]+)/i]], ['404 not found', [/(?:404)[^\d]*([\d,. ]+)/i]],
-    ['4xx responses', [/(?:4xx)[^\d]*([\d,. ]+)/i]], ['5xx responses', [/(?:5xx|500)[^\d]*([\d,. ]+)/i]],
-    ['Page could not be reached', [/Page could not be reached[^\d]*([\d,. ]+)/i]], ['Timeout', [/Timeout[^\d]*([\d,. ]+)/i]]
+    ['Total crawl requests', [/Total crawl requests\s*([\d,.\s]+(?:\s*(?:K|thousand|тыс\.?|M|million|млн\.?))?)/i, /Всего запросов[^\d]*([\d,.\s]+(?:\s*(?:тыс\.?|млн\.?|K|M))?)/i]],
+    ['Average response time (ms)', [/Average response time[^\d]*([\d,.\s]+)/i, /Среднее время ответа[^\d]*([\d,.\s]+)/i]]
   ];
   for (const [label, patterns] of crawl) add('Crawl stats', label, findValue(body, patterns));
+  await importCrawlDrilldowns(page, id);
   body = await visit(page, `https://search.google.com/search-console/settings/crawl-stats/host-status?resource_id=${id}`, 'Host status');
   add('Crawl stats', 'Server connectivity problems · last month', findValue(body, [/Server connectivity[^\d]*([\d,. ]+)/i, /Подключение к серверу[^\d]*([\d,. ]+)/i]));
   const connectivity = [...body.matchAll(/(?:Server connectivity|Подключение к серверу)[^\n]*\n?[^\d]*(\d+)/gi)].map(match => match[1]);
@@ -70,13 +149,25 @@ try {
   body = await visit(page, `https://search.google.com/search-console/performance/search-analytics/ai?resource_id=${id}`, 'AI search performance');
   add('AI search · 28 days', 'Impressions', findValue(body, [/Impressions\s*([\d,. ]+)/i, /Показы\s*([\d,. ]+)/i]));
   let rows = await tableRows(page, 100);
-  for (const row of rows) { if (/^https?:\/\//i.test(row[0])) add('AI search · page', row[0], row.slice(1).join(' · ')); }
-  // Switch tabs by text when Google has rendered the controls in this locale.
-  for (const [tab, group, limit] of [['Countries', 'AI search · country', 10], ['Страны', 'AI search · country', 10], ['Devices', 'AI search · device', 3], ['Устройства', 'AI search · device', 3]]) {
-    const control = page.getByText(tab, { exact: true }).first();
-    if (await control.isVisible().catch(() => false)) { await control.click().catch(() => {}); await page.waitForTimeout(900); rows = await tableRows(page, limit); for (const row of rows) add(group, row[0], row.slice(1).join(' · ')); }
+  for (const row of rows) {
+    const url = firstURL(row[0]);
+    if (url) add('AI search · page', url, row.slice(1).join(' · '));
   }
-  const report = { target, fetchedAt: new Date().toISOString(), metrics };
+  // Use actual tab controls, not a generic text match: a page URL can contain
+  // the same word and previously caused the page table to be saved as countries.
+  if (await activateTab(page, ['countries', 'страны'])) {
+    rows = await tableRows(page, 10);
+    for (const row of rows) {
+      if (!/https?:\/\//i.test(row[0]) && row[0].trim().length > 1) add('AI search · country', row[0], row.slice(1).join(' · '));
+    }
+  }
+  if (await activateTab(page, ['devices', 'устройства'])) {
+    rows = await tableRows(page, 3);
+    for (const row of rows) {
+      if (/desktop|mobile|tablet|компьютер|мобиль|планшет/i.test(row[0])) add('AI search · device', row[0], row.slice(1).join(' · '));
+    }
+  }
+  const report = { target, fetchedAt: new Date().toISOString(), parserVersion: 3, metrics };
   await writeFile(output, JSON.stringify(report, null, 2)); await state('Search Console property reports imported');
 } catch (error) { await state(error instanceof Error ? error.message : String(error)); console.error(error); process.exitCode = 1; }
 finally { await page?.close().catch(() => {}); await browser?.close().catch(() => {}); }

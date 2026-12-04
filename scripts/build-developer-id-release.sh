@@ -23,6 +23,13 @@ cp AppBundle/Assets/ShareSpider.icns "$app/Contents/Resources/ShareSpider.icns"
 cp .build/release/SEOSpiderAgent "$app/Contents/MacOS/SEOSpiderAgent"
 ditto .build/arm64-apple-macosx/release/SEOSpiderAgent_ShareSpider.bundle "$app/Contents/Resources/SEOSpiderAgent_ShareSpider.bundle"
 
+# Resources occasionally originate from browsers and can carry quarantine,
+# provenance or Finder access-control attributes.  They are not part of the
+# application payload and must not be shipped inside a signed app: on another
+# Mac nested quarantine metadata can make LaunchServices refuse the bundle
+# even when the outer Developer ID signature is valid.
+xattr -cr "$app"
+
 # Sign every Mach-O payload before its enclosing bundle/app.  The linguistic
 # runtime contains Python extensions (.so); signing only Node left those files
 # unsigned and Apple correctly rejected notarization.

@@ -173,6 +173,14 @@ struct AISearchProject: Identifiable, Codable, Hashable {
     }
 }
 
+/// A lightweight task reference accepted from the local MCP server.  The
+/// project itself is always loaded from local application storage, so browser
+/// profiles, proxy credentials and query comments never travel via URL.
+struct AISearchAutomationTask: Codable, Sendable {
+    var projectID: UUID? = nil
+    var siteURL: String = ""
+}
+
 struct AISearchResult: Identifiable, Codable, Hashable {
     var id = UUID()
     var queryID: UUID
@@ -386,6 +394,62 @@ final class AISearchProjectStore: ObservableObject {
         guard let data = try? JSONEncoder().encode(runs) else { return }
         try? data.write(to: runsFile, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: runsFile.path)
+    }
+}
+
+/// Headless-in-the-app runner for a saved AI Visibility project.  It shares
+/// exactly the same Playwright runner and persisted run history as the Start
+/// AI button, while allowing Codex/MCP to queue a run without UI automation.
+@MainActor
+enum AISearchAutomation {
+    static func runPendingTask() async {
+        guard let task = AutomationBridge.consumeAISearchTask() else {
+            AutomationBridge.writeAISearchTaskStatus(.init(state: "error", message: "No AI monitoring task payload was found."))
+            return
+        }
+        let store = AISearchProjectStore.shared
+        let project = task.projectID.flatMap { id in store.projects.first { $0.id == id } }
+            ?? store.project(forSiteURL: task.siteURL)
+        guard let project else {
+            AutomationBridge.writeAISearchTaskStatus(.init(state: "error", message: "The requested AI Visibility project was not found."))
+            return
+        }
+
+        let runID = UUID()
+        let startedAt = Date()
+        let logFilePath = AISearchRunLogFile.create(project: project, runID: runID, startedAt: startedAt)?.path ?? ""
+        var partialResults: [AISearchResult] = []
+        var eventLog: [String] = ["[\(startedAt.formatted(date: .omitted, time: .standard))] Automation task started."]
+        AISearchRunLogFile.append(eventLog[0], to: logFilePath)
+        AutomationBridge.writeAISearchTaskStatus(.init(state: "running", message: "Opening Chrome and starting \(project.name).", itemID: runID.uuidString))
+
+        var report = await AISearchPlaywrightRunner.run(project: project, onProgress: { message in
+            let event = "[\(Date().formatted(date: .omitted, time: .standard))] \(message)"
+            await MainActor.run {
+                eventLog.append(event)
+                AISearchRunLogFile.append(event, to: logFilePath)
+                AutomationBridge.writeAISearchTaskStatus(.init(state: "running", message: message, itemID: runID.uuidString))
+            }
+        }, onResult: { result in
+            await MainActor.run {
+                partialResults.append(result)
+                let event = "[\(Date().formatted(date: .omitted, time: .standard))] \(AISearchRunLogFile.resultSummary(result))"
+                eventLog.append(event)
+                AISearchRunLogFile.append(event, to: logFilePath)
+                store.upsert(run: AISearchRun(id: runID, date: startedAt, results: partialResults, eventLog: eventLog, logFilePath: logFilePath, engines: project.engines.sorted { $0.shortTitle < $1.shortTitle }), projectID: project.id)
+            }
+        })
+        report.id = runID
+        report.date = startedAt
+        report.eventLog = eventLog
+        report.logFilePath = logFilePath
+        report.engines = project.engines.sorted { $0.shortTitle < $1.shortTitle }
+        store.upsert(run: report, projectID: project.id)
+        AutomationBridge.writeAISearchTaskStatus(.init(
+            state: report.error.isEmpty ? "completed" : "error",
+            message: report.error.isEmpty ? "AI monitoring completed: \(report.results.count) result(s)." : report.error,
+            itemID: runID.uuidString
+        ))
     }
 }
 

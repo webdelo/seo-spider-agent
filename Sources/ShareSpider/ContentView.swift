@@ -1964,7 +1964,7 @@ struct ContentView: View {
         .task {
             model.licenseManager = licence
             if let pendingCommand = AutomationBridge.consumePendingCommand() {
-                model.handleLaunchURL(pendingCommand)
+                handleAutomationCommand(pendingCommand)
             }
             // macOS may suspend an app that is not running, therefore scheduled
             // checks start as soon as ShareSpider is opened. One batch at a time
@@ -1982,7 +1982,7 @@ struct ContentView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 if let pendingCommand = AutomationBridge.consumePendingCommand() {
-                    model.handleLaunchURL(pendingCommand)
+                    handleAutomationCommand(pendingCommand)
                 }
             }
         }
@@ -1991,7 +1991,7 @@ struct ContentView: View {
                 _ = projectJournal.importProjects(from: payload)
             } else {
                 _ = AutomationBridge.consumePendingCommand()
-                model.handleLaunchURL(url)
+                handleAutomationCommand(url)
             }
         }
         .toolbar {
@@ -2002,6 +2002,25 @@ struct ContentView: View {
                     BrandLogo(width: 220, height: 42)
                 }
             }
+        }
+    }
+
+    /// Handles URL commands that are owned by locally persisted analysis
+    /// stores. Crawl commands stay in CrawlViewModel; analysis commands can be
+    /// queued even when their tab has not yet been opened.
+    private func handleAutomationCommand(_ url: URL) {
+        guard url.scheme == "sharespider" else { model.handleLaunchURL(url); return }
+        switch url.host {
+        case "seo-text":
+            seoTextAnalysisEnabled = true
+            tab = 7
+            Task { await SEOTextAutomation.runPendingTask() }
+        case "ai-monitor":
+            AISearchModeSettings.enabled = true
+            tab = 5
+            Task { await AISearchAutomation.runPendingTask() }
+        default:
+            model.handleLaunchURL(url)
         }
     }
 

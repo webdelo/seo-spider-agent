@@ -20,12 +20,55 @@ enum AutomationBridge {
     static var performanceLogURL: URL { directory.appendingPathComponent("performance-log.jsonl") }
     static var pendingAIAuditContextURL: URL { directory.appendingPathComponent("pending-ai-audit-context.json") }
     static var aiAuditResultURL: URL { directory.appendingPathComponent("ai-audit-result.json") }
+    static var pendingSEOTextTaskURL: URL { directory.appendingPathComponent("pending-seo-text-task.json") }
+    static var seoTextTaskStatusURL: URL { directory.appendingPathComponent("seo-text-task-status.json") }
+    static var pendingAISearchTaskURL: URL { directory.appendingPathComponent("pending-ai-search-task.json") }
+    static var aiSearchTaskStatusURL: URL { directory.appendingPathComponent("ai-search-task-status.json") }
+
+    /// Minimal, credential-free status shared with the local MCP bridge.  The
+    /// full report remains in the app's normal local storage.
+    struct TaskStatus: Codable {
+        var state: String
+        var message: String
+        var itemID: String = ""
+        var updatedAt = Date()
+    }
 
     static func writeAIAuditContext(_ data: Data) { try? data.write(to: pendingAIAuditContextURL, options: .atomic) }
     static func consumeAIAuditResult() -> Data? {
         guard let data = try? Data(contentsOf: aiAuditResultURL) else { return nil }
         try? FileManager.default.removeItem(at: aiAuditResultURL)
         return data
+    }
+
+    static func writeSEOTextTask(_ task: SEOTextAutomationTask) {
+        guard let data = try? JSONEncoder().encode(task) else { return }
+        try? data.write(to: pendingSEOTextTaskURL, options: .atomic)
+    }
+    static func consumeSEOTextTask() -> SEOTextAutomationTask? {
+        guard let data = try? Data(contentsOf: pendingSEOTextTaskURL),
+              let task = try? JSONDecoder().decode(SEOTextAutomationTask.self, from: data) else { return nil }
+        try? FileManager.default.removeItem(at: pendingSEOTextTaskURL)
+        return task
+    }
+    static func writeSEOTextTaskStatus(_ status: TaskStatus) {
+        guard let data = try? JSONEncoder().encode(status) else { return }
+        try? data.write(to: seoTextTaskStatusURL, options: .atomic)
+    }
+
+    static func writeAISearchTask(_ task: AISearchAutomationTask) {
+        guard let data = try? JSONEncoder().encode(task) else { return }
+        try? data.write(to: pendingAISearchTaskURL, options: .atomic)
+    }
+    static func consumeAISearchTask() -> AISearchAutomationTask? {
+        guard let data = try? Data(contentsOf: pendingAISearchTaskURL),
+              let task = try? JSONDecoder().decode(AISearchAutomationTask.self, from: data) else { return nil }
+        try? FileManager.default.removeItem(at: pendingAISearchTaskURL)
+        return task
+    }
+    static func writeAISearchTaskStatus(_ status: TaskStatus) {
+        guard let data = try? JSONEncoder().encode(status) else { return }
+        try? data.write(to: aiSearchTaskStatusURL, options: .atomic)
     }
 
     static func consumePendingProjectImport() -> String? {

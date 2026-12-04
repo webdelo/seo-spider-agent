@@ -9,7 +9,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 const exec = promisify(execFile);
-const appPath = '/Applications/ShareSpider.app';
+const appPaths = ['/Applications/SEOSpiderAgent.app', '/Applications/ShareSpider.app'];
 const dataDirectory = join(homedir(), 'Library', 'Application Support', 'ShareSpider');
 const pendingImport = join(dataDirectory, 'pending-project-import.txt');
 const pendingCommand = join(dataDirectory, 'pending-command.txt');
@@ -19,6 +19,12 @@ const pendingGSCSiteReport = join(dataDirectory, 'pending-gsc-site-report.csv');
 const batchStatus = join(dataDirectory, 'batch-status.json');
 const performanceLog = join(dataDirectory, 'performance-log.jsonl');
 const projectsFile = join(dataDirectory, 'projects-journal.json');
+const pendingSEOTextTask = join(dataDirectory, 'pending-seo-text-task.json');
+const seoTextTaskStatus = join(dataDirectory, 'seo-text-task-status.json');
+const pendingAISearchTask = join(dataDirectory, 'pending-ai-search-task.json');
+const aiSearchTaskStatus = join(dataDirectory, 'ai-search-task-status.json');
+
+function appPath() { return appPaths.find(existsSync); }
 
 function result(text) { return { content: [{ type: 'text', text }] }; }
 function toolError(message) { return { content: [{ type: 'text', text: message }], isError: true }; }
@@ -28,14 +34,15 @@ function appURL(command, values = {}) {
   return url.href;
 }
 async function openApp(url) {
-  if (!existsSync(appPath)) throw new Error('ShareSpider.app is not installed in /Applications.');
+  const installedApp = appPath();
+  if (!installedApp) throw new Error('SEOSpiderAgent.app is not installed in /Applications.');
   mkdirSync(dataDirectory, { recursive: true });
   writeFileSync(pendingCommand, url, 'utf8');
   const running = await isAppRunning();
   // Launch only when ShareSpider is not already running. Calling `open -a`
   // repeatedly can create an additional SwiftUI window for the same process.
   if (!running) {
-    await exec('/usr/bin/open', ['-g', '-a', appPath]);
+    await exec('/usr/bin/open', ['-g', '-a', installedApp]);
     return; // the app consumes the pending command after it is ready
   }
   // Do not open the custom URL when the app is already running. macOS treats
@@ -45,8 +52,10 @@ async function openApp(url) {
   return;
 }
 async function isAppRunning() {
-  try { await exec('/usr/bin/pgrep', ['-x', 'ShareSpider']); return true; }
-  catch { return false; }
+  for (const processName of ['SEOSpiderAgent', 'ShareSpider']) {
+    try { await exec('/usr/bin/pgrep', ['-x', processName]); return true; } catch { /* try the next name */ }
+  }
+  return false;
 }
 function parseJSON(path, fallback) {
   try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return fallback; }
@@ -168,13 +177,47 @@ const tools = [
     description: 'List locally saved ShareSpider projects and their latest issue totals.',
     inputSchema: { type: 'object', properties: {} }
   }
+  ,{
+    name: 'sharespider_run_seo_text_analysis',
+    description: 'Create and run a full SEO TXT analysis in the native app without UI automation. Supply the page being optimised, competitors, primary/additional queries, language and optional region. Results, history and briefs remain in the SEO TXT tab.',
+    inputSchema: { type: 'object', properties: {
+      name: { type: 'string', description: 'Optional local analysis name.' },
+      ownURL: { type: 'string', description: 'URL of the page being optimised.' },
+      competitorURLs: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string' }, description: 'Competitor URLs; one to twenty absolute http(s) URLs.' },
+      mainQuery: { type: 'string', description: 'Primary target query.' },
+      additionalQueries: { type: 'array', items: { type: 'string' }, description: 'Optional supplementary queries.' },
+      language: { type: 'string', enum: ['Auto', 'RU', 'EN'], description: 'Text language. Default: Auto.' },
+      region: { type: 'string', description: 'Optional city, state, country or other topographic context.' },
+      targetWordCount: { type: 'integer', minimum: 1, description: 'Optional target body-word count.' },
+      minimumIntersections: { type: 'integer', minimum: 1, maximum: 20, description: 'Minimum competitor intersections for n-grams. Default: 3.' }
+    }, required: ['ownURL', 'competitorURLs', 'mainQuery'] }
+  }
+  ,{
+    name: 'sharespider_get_seo_text_status',
+    description: 'Read the status of the most recent SEO TXT task queued through ShareSpider MCP.',
+    inputSchema: { type: 'object', properties: {} }
+  }
+  ,{
+    name: 'sharespider_run_ai_monitoring',
+    description: 'Start a saved AI Visibility project by its site URL or project UUID. The app uses its dedicated local Chrome profile and saved project settings; it never uses UI computer control.',
+    inputSchema: { type: 'object', properties: {
+      siteURL: { type: 'string', description: 'Saved project site URL, e.g. https://webdelo.de/.' },
+      projectID: { type: 'string', description: 'Optional saved project UUID.' }
+    } }
+  }
+  ,{
+    name: 'sharespider_get_ai_monitoring_status',
+    description: 'Read the current or latest status of an AI Visibility task queued through ShareSpider MCP.',
+    inputSchema: { type: 'object', properties: {} }
+  }
 ];
 
 async function callTool(name, args = {}) {
   if (name === 'sharespider_open') {
-    if (!existsSync(appPath)) throw new Error('ShareSpider.app is not installed in /Applications.');
+    const installedApp = appPath();
+    if (!installedApp) throw new Error('SEOSpiderAgent.app is not installed in /Applications.');
     if (await isAppRunning()) return result('ShareSpider is already open.');
-    await exec('/usr/bin/open', ['-g', '-a', appPath]);
+    await exec('/usr/bin/open', ['-g', '-a', installedApp]);
     return result('Opened native ShareSpider.');
   }
   if (name === 'sharespider_run_batch') {
@@ -279,6 +322,46 @@ async function callTool(name, args = {}) {
     const projects = parseJSON(projectsFile, []);
     const view = projects.map((project) => ({ name: project.name, url: project.startURL, type: project.kind, latestIssueTotal: (project.runs?.at(-1)?.errors ? Object.values(project.runs.at(-1).errors).reduce((sum, value) => sum + Number(value || 0), 0) : 0) }));
     return result(JSON.stringify(view, null, 2));
+  }
+  if (name === 'sharespider_run_seo_text_analysis') {
+    const ownURL = String(args.ownURL ?? '').trim();
+    if (!/^https?:\/\/.+/i.test(ownURL)) throw new Error('Provide an absolute http(s) ownURL.');
+    const competitors = Array.isArray(args.competitorURLs) ? args.competitorURLs.map(String).map(value => value.trim()).filter(value => /^https?:\/\/.+/i.test(value)) : [];
+    if (!competitors.length) throw new Error('Provide one or more absolute competitor URLs.');
+    if (competitors.length > 20) throw new Error('SEO TXT accepts no more than 20 competitor URLs.');
+    const mainQuery = String(args.mainQuery ?? '').trim();
+    if (!mainQuery) throw new Error('Provide a mainQuery.');
+    const task = {
+      name: String(args.name ?? '').trim(), ownURL, competitorURLs: [...new Set(competitors)], mainQuery,
+      additionalQueries: Array.isArray(args.additionalQueries) ? args.additionalQueries.map(String).map(value => value.trim()).filter(Boolean) : [],
+      language: ['Auto', 'RU', 'EN'].includes(args.language) ? args.language : 'Auto',
+      region: String(args.region ?? '').trim(),
+      targetWordCount: Number.isInteger(args.targetWordCount) ? args.targetWordCount : null,
+      minimumIntersections: Math.max(1, Math.min(20, Number(args.minimumIntersections ?? 3)))
+    };
+    mkdirSync(dataDirectory, { recursive: true });
+    writeFileSync(pendingSEOTextTask, JSON.stringify(task, null, 2), 'utf8');
+    writeFileSync(seoTextTaskStatus, JSON.stringify({ state: 'queued', message: 'SEO TXT task queued for native ShareSpider.', updatedAt: new Date().toISOString() }, null, 2), 'utf8');
+    await openApp(appURL('seo-text', { start: 1 }));
+    return result(`Queued SEO TXT analysis with ${task.competitorURLs.length} competitor(s). Use sharespider_get_seo_text_status to track it.`);
+  }
+  if (name === 'sharespider_get_seo_text_status') {
+    const status = parseJSON(seoTextTaskStatus, null);
+    return result(status ? JSON.stringify(status, null, 2) : 'No SEO TXT task status has been recorded yet.');
+  }
+  if (name === 'sharespider_run_ai_monitoring') {
+    const siteURL = String(args.siteURL ?? '').trim();
+    const projectID = String(args.projectID ?? '').trim();
+    if (!siteURL && !projectID) throw new Error('Provide either a saved siteURL or projectID.');
+    mkdirSync(dataDirectory, { recursive: true });
+    writeFileSync(pendingAISearchTask, JSON.stringify({ siteURL, projectID: projectID || null }, null, 2), 'utf8');
+    writeFileSync(aiSearchTaskStatus, JSON.stringify({ state: 'queued', message: 'AI monitoring task queued for native ShareSpider.', updatedAt: new Date().toISOString() }, null, 2), 'utf8');
+    await openApp(appURL('ai-monitor', { start: 1 }));
+    return result('Queued AI Visibility monitoring in native ShareSpider. Use sharespider_get_ai_monitoring_status to track it.');
+  }
+  if (name === 'sharespider_get_ai_monitoring_status') {
+    const status = parseJSON(aiSearchTaskStatus, null);
+    return result(status ? JSON.stringify(status, null, 2) : 'No AI monitoring task status has been recorded yet.');
   }
   throw new Error(`Unknown tool: ${name}`);
 }

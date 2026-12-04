@@ -86,6 +86,21 @@ struct SEOTextAnalysis: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+/// Payload accepted from the local ShareSpider MCP bridge.  URLs and analysis
+/// settings are the same inputs shown in the SEO TXT “New analysis” sheet;
+/// no page text, cookies or browser credentials are passed through the bridge.
+struct SEOTextAutomationTask: Codable, Sendable {
+    var name: String = ""
+    var ownURL: String = ""
+    var competitorURLs: [String] = []
+    var mainQuery: String = ""
+    var additionalQueries: [String] = []
+    var language: String = "Auto"
+    var region: String = ""
+    var targetWordCount: Int? = nil
+    var minimumIntersections: Int = 3
+}
+
 struct SEOTextEntity: Codable, Hashable, Identifiable, Sendable {
     var id = UUID()
     var name = ""
@@ -159,6 +174,31 @@ enum SEOTextAnalysisStoreError: LocalizedError {
         case .noURLs: return "Добавьте хотя бы один URL конкурента."
         case .tooManyURLs: return "За один анализ можно добавить не более 20 URL конкурентов."
         case .invalidURLs(let values): return "Некорректные URL: \(values.joined(separator: ", "))"
+        }
+    }
+}
+
+/// Entry point for `sharespider://seo-text`.  Keeping this outside a SwiftUI
+/// view lets a task start even when the SEO TXT tab is not currently visible.
+@MainActor
+enum SEOTextAutomation {
+    static func runPendingTask() async {
+        guard let task = AutomationBridge.consumeSEOTextTask() else {
+            AutomationBridge.writeSEOTextTaskStatus(.init(state: "error", message: "No SEO TXT task payload was found."))
+            return
+        }
+        AutomationBridge.writeSEOTextTaskStatus(.init(state: "running", message: "Creating SEO TXT analysis."))
+        let result = await SEOTextAnalysisStore.shared.runAutomationTask(task)
+        switch result {
+        case .success(let analysis):
+            let failures = analysis.documents.filter { !$0.error.isEmpty }.count
+            AutomationBridge.writeSEOTextTaskStatus(.init(
+                state: "completed",
+                message: "SEO TXT analysis completed: \(analysis.documents.count - failures)/\(analysis.documents.count) pages parsed.",
+                itemID: analysis.id.uuidString
+            ))
+        case .failure(let error):
+            AutomationBridge.writeSEOTextTaskStatus(.init(state: "error", message: error.localizedDescription))
         }
     }
 }
@@ -471,6 +511,30 @@ final class SEOTextAnalysisStore: ObservableObject {
         value.processingLog.append("[\(Self.logTime())] Анализ завершён: \(documents.filter { $0.error.isEmpty }.count) из \(documents.count) страниц обработано.")
         update(value)
         await recordHistorySnapshot(for: value, label: "Съём")
+    }
+
+    /// Creates and starts an analysis requested by the local MCP integration.
+    /// It deliberately delegates to `run` so UI- and MCP-created analyses have
+    /// identical parsing, relevance filtering, snapshots and persistence.
+    func runAutomationTask(_ task: SEOTextAutomationTask) async -> Result<SEOTextAnalysis, Error> {
+        do {
+            let urls = task.competitorURLs.joined(separator: "\n")
+            let analysis = try create(
+                name: task.name,
+                mainQuery: task.mainQuery,
+                additionalQueries: task.additionalQueries.joined(separator: "\n"),
+                language: task.language,
+                region: task.region,
+                urlsText: urls,
+                ownURL: task.ownURL,
+                targetWords: task.targetWordCount.map(String.init) ?? "",
+                intersections: task.minimumIntersections
+            )
+            await run(analysis)
+            return .success(self.analysis(id: analysis.id) ?? analysis)
+        } catch {
+            return .failure(error)
+        }
     }
 
     static func normalizedURLs(_ text: String) -> [String] {

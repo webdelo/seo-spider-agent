@@ -50,6 +50,16 @@ struct GoogleNLPTripleArtifact: Codable, Hashable, Identifiable {
     var dependencyLabel: String
 }
 
+/// A competitor relation together with its exact normalized presence in the
+/// analysed page. The source URL intentionally remains the first field so an
+/// editor can review a candidate in context before deciding to use it.
+struct GoogleNLPTripleUsageRow: Hashable, Identifiable {
+    var id: String
+    var source: String
+    var triple: String
+    var usedOnOwnWebsite: Bool
+}
+
 enum GoogleCloudNaturalLanguage {
     private struct Token {
         var index: Int; var content: String; var lemma: String; var tag: String; var head: Int; var edge: String; var offset: Int
@@ -182,6 +192,33 @@ enum GoogleCloudNaturalLanguage {
             result[key] = current
         }}
         return result.values.filter { $0.competitorDocumentIDs.count >= 2 }.sorted { $0.competitorDocumentIDs.count > $1.competitorDocumentIDs.count }
+    }
+
+    static func tripleKey(_ triple: GoogleNLPTripleArtifact) -> String {
+        canonical(triple.subject) + "|" + canonical(triple.predicate) + "|" + canonical(triple.object)
+    }
+
+    static func ownTripleKeys(artifacts: [GoogleNLPDocumentArtifact], documents: [SEOTextAnalysisDocument]) -> Set<String> {
+        let ownIDs = Set(documents.filter(\.isOwnPage).map(\.id))
+        return Set(artifacts.filter { ownIDs.contains($0.documentID) }.flatMap(\.triples).map(tripleKey))
+    }
+
+    static func tripleUsageRows(artifacts: [GoogleNLPDocumentArtifact], documents: [SEOTextAnalysisDocument]) -> [GoogleNLPTripleUsageRow] {
+        let ownIDs = Set(documents.filter(\.isOwnPage).map(\.id))
+        let ownKeys = ownTripleKeys(artifacts: artifacts, documents: documents)
+        var rows: [GoogleNLPTripleUsageRow] = []
+        for artifact in artifacts where !ownIDs.contains(artifact.documentID) {
+            for triple in artifact.triples {
+                let row = GoogleNLPTripleUsageRow(
+                    id: "\(artifact.documentID.uuidString)|\(triple.id.uuidString)",
+                    source: artifact.url,
+                    triple: "\(triple.subject) → \(triple.predicate) → \(triple.object)",
+                    usedOnOwnWebsite: ownKeys.contains(tripleKey(triple))
+                )
+                rows.append(row)
+            }
+        }
+        return rows.sorted { lhs, rhs in lhs.source == rhs.source ? lhs.triple < rhs.triple : lhs.source < rhs.source }
     }
 
     private static func canonical(_ value: String) -> String {

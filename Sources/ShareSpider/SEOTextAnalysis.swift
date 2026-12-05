@@ -2004,6 +2004,7 @@ struct SEOTextAnalysisView: View {
     @State private var sortMode = "Плотность"
     @State private var headingsAIInProgress = false
     @State private var entitiesAIInProgress = false
+    @State private var showOnlyUnusedTriples = true
     @State private var entitiesError = ""
     @State private var entitiesStage = 0
     @State private var entitiesActiveDomain = ""
@@ -2535,6 +2536,8 @@ struct SEOTextAnalysisView: View {
         let values = (store.entities[analysis.id] ?? []).filter { $0.competitorDocumentIDs.count >= entityThreshold }
         let triples = store.semanticTriples[analysis.id] ?? []
         let googleArtifacts = store.googleNLPArtifacts[analysis.id] ?? []
+        let tripleUsageRows = GoogleCloudNaturalLanguage.tripleUsageRows(artifacts: googleArtifacts, documents: analysis.documents)
+        let displayedTripleUsageRows = showOnlyUnusedTriples ? tripleUsageRows.filter { !$0.usedOnOwnWebsite } : tripleUsageRows
         let competitorCount = max(1, analysis.includedCompetitorDocuments.count)
         let threshold = min(max(2, analysis.minimumIntersections), competitorCount)
         let visibleTriples = triples.filter { $0.competitorDocumentIDs.count >= threshold }
@@ -2596,7 +2599,7 @@ struct SEOTextAnalysisView: View {
                     HStack {
                         Text("Google Cloud NLP · по сайтам").font(.headline)
                         Spacer()
-                        Button("Export triples CSV") { SEOTextGoogleNLPExporter.exportCSV(analysis: analysis, artifacts: googleArtifacts, intersections: triples) }
+                        Button("Export triples CSV") { SEOTextGoogleNLPExporter.exportCSV(analysis: analysis, artifacts: googleArtifacts, documents: analysis.documents, intersections: triples) }
                         Button("Export raw JSON") { SEOTextGoogleNLPExporter.exportJSON(analysis: analysis, artifacts: googleArtifacts, intersections: triples) }
                     }
                     Text("Сущности, триплеты, синтаксические метки и полные ответы Google API сохранены локально. Пересечения учитывают два или более уникальных конкурента.")
@@ -2613,6 +2616,32 @@ struct SEOTextAnalysisView: View {
                             Text(triples.filter { $0.competitorDocumentIDs.contains(artifact.documentID) && $0.competitorDocumentIDs.count >= 2 }.map { "\($0.subject) → \($0.predicate) → \($0.object)" }.joined(separator: "\n")).lineLimit(5)
                         }.width(min: 240, ideal: 370)
                     }.frame(minHeight: min(CGFloat(googleArtifacts.count) * 72 + 35, 350))
+                }
+            }
+            if !tripleUsageRows.isEmpty {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack {
+                        Text("Триплеты конкурентов").font(.headline)
+                        Text("\(displayedTripleUsageRows.count)").font(.caption).foregroundStyle(.secondary)
+                        Toggle("Только неиспользуемые", isOn: $showOnlyUnusedTriples).toggleStyle(.checkbox)
+                        Spacer()
+                        Button("Export unused triples CSV") {
+                            SEOTextGoogleNLPExporter.exportUnusedTriplesCSV(analysis: analysis, rows: tripleUsageRows.filter { !$0.usedOnOwnWebsite })
+                        }.disabled(!tripleUsageRows.contains { !$0.usedOnOwnWebsite })
+                    }
+                    Text("Зелёная отметка: такая нормализованная связь есть в анализируемом тексте. Красная: в нём не найдена. Экспорт неиспользуемых содержит только «Источник» и «Триплет».")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Table(displayedTripleUsageRows) {
+                        TableColumn("Источник") { Text($0.source).lineLimit(2).help($0.source) }.width(min: 220, ideal: 360)
+                        TableColumn("Триплет") { row in
+                            HStack(spacing: 7) {
+                                Image(systemName: row.usedOnOwnWebsite ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .foregroundStyle(row.usedOnOwnWebsite ? Color.green : Color.orange)
+                                    .help(row.usedOnOwnWebsite ? "Используется в анализируемом тексте" : "Не используется в анализируемом тексте")
+                                Text(row.triple).lineLimit(3)
+                            }
+                        }.width(min: 360, ideal: 680)
+                    }.frame(minHeight: min(CGFloat(displayedTripleUsageRows.count) * 48 + 35, 420))
                 }
             }
             Divider()
@@ -2991,7 +3020,7 @@ enum SEOTextBriefExporter {
 }
 
 enum SEOTextGoogleNLPExporter {
-    @MainActor static func exportCSV(analysis: SEOTextAnalysis, artifacts: [GoogleNLPDocumentArtifact], intersections: [SEOTextSemanticTriple]) {
+    @MainActor static func exportCSV(analysis: SEOTextAnalysis, artifacts: [GoogleNLPDocumentArtifact], documents: [SEOTextAnalysisDocument], intersections: [SEOTextSemanticTriple]) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "Google-NLP-Triples-\(safeName(analysis.name)).csv"
         panel.allowedContentTypes = [.commaSeparatedText]
@@ -2999,19 +3028,33 @@ enum SEOTextGoogleNLPExporter {
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         guard panel.runModal() == .OK, let url = panel.url else { return }
         var lines = ["URL,Entities,Google Knowledge Graph IDs,Subject,Predicate,Object,Sentence,Dependency,Intersection sites,Google raw response count"]
+        let ownTripleKeys = GoogleCloudNaturalLanguage.ownTripleKeys(artifacts: artifacts, documents: documents)
+        lines[0] += ",Used in analysed text"
         for artifact in artifacts {
             let entities = artifact.entities.map(\.name).joined(separator: " | ")
             let googleIDs = artifact.entities.compactMap(\.googleKnowledgeGraphID).joined(separator: " | ")
             if artifact.triples.isEmpty {
-                lines.append(csv([artifact.url, entities, googleIDs, "", "", "", "", "", "0", String(artifact.responses.count)]))
+                lines.append(csv([artifact.url, entities, googleIDs, "", "", "", "", "", "0", String(artifact.responses.count), ""]))
             }
             for triple in artifact.triples {
                 let keyCount = intersections.first { value in
                     value.competitorDocumentIDs.contains(artifact.documentID) && value.subject.caseInsensitiveCompare(triple.subject) == .orderedSame && value.predicate.caseInsensitiveCompare(triple.predicate) == .orderedSame && value.object.caseInsensitiveCompare(triple.object) == .orderedSame
                 }?.competitorDocumentIDs.count ?? 0
-                lines.append(csv([artifact.url, entities, googleIDs, triple.subject, triple.predicate, triple.object, triple.sentence, triple.dependencyLabel, String(keyCount), String(artifact.responses.count)]))
+                let used = ownTripleKeys.contains(GoogleCloudNaturalLanguage.tripleKey(triple)) ? "Yes" : "No"
+                lines.append(csv([artifact.url, entities, googleIDs, triple.subject, triple.predicate, triple.object, triple.sentence, triple.dependencyLabel, String(keyCount), String(artifact.responses.count), used]))
             }
         }
+        try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    @MainActor static func exportUnusedTriplesCSV(analysis: SEOTextAnalysis, rows: [GoogleNLPTripleUsageRow]) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Google-NLP-Unused-Triples-\(safeName(analysis.name)).csv"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.canCreateDirectories = true
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let lines = ["Source,Triple"] + rows.map { csv([$0.source, $0.triple]) }
         try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 

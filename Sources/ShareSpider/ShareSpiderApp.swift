@@ -5,7 +5,11 @@ import Foundation
 struct ShareSpiderApp: App {
     @StateObject private var licence = LicenseManager()
     init() {
-        if !SingleInstance.shared.acquire() {
+        // The integration runner deliberately uses the same stored cards as
+        // the app, but it must not be rejected just because the normal UI is
+        // open and collecting positions in another process.
+        let isSemanticTriplesTest = CommandLine.arguments.contains("--semantic-triples-test")
+        if !isSemanticTriplesTest && !SingleInstance.shared.acquire() {
             DispatchQueue.main.async { NSApp.terminate(nil) }
         }
     }

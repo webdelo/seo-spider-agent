@@ -5532,6 +5532,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var pageSpeedKey = PSIKeychain.load()
     @State private var openRouterKey = OpenRouterKeychain.load()
+    @State private var googleCloudNLPKey = GoogleCloudNLPKeychain.load()
     @State private var ruCaptchaKey = RuCaptchaKeyStore.load()
     @AppStorage("ai-search-mode-enabled") private var aiSearchMode = false
     @AppStorage("seo-text-analysis-enabled") private var seoTextAnalysisMode = false
@@ -5691,6 +5692,11 @@ struct SettingsView: View {
                     Text("Source HTML and cleaned text are stored only on this Mac.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                GroupBox("Google Cloud Natural Language") {
+                    PremiumCredentialField("Google Cloud NLP API key", text: $googleCloudNLPKey)
+                    Text(googleCloudNLPKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Not configured. Semantic Triples requires this key." : "Configured locally. Semantic Triples uses Google entities and syntax; raw responses stay only on this Mac for export.")
+                        .font(.caption).foregroundStyle(googleCloudNLPKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.secondary : Color.green)
+                }
                 if aiProviderSettings.agent == .hermes {
                     GroupBox("Hermes") {
                         TextField("Hermes Endpoint", text: $hermesSettings.endpoint)
@@ -5789,6 +5795,7 @@ struct SettingsView: View {
                 Button("Save") {
                     PSIKeychain.save(pageSpeedKey)
                     OpenRouterKeychain.save(openRouterKey)
+                    GoogleCloudNLPKeychain.save(googleCloudNLPKey)
                     RuCaptchaKeyStore.save(ruCaptchaKey)
                     AISearchModeSettings.enabled = aiSearchMode
                     AhrefsKeychain.save(ahrefsKey)

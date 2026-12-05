@@ -210,6 +210,7 @@ final class SEOTextAnalysisStore: ObservableObject {
     @Published private(set) var headingAIReports: [UUID: String] = [:]
     @Published private(set) var entities: [UUID: [SEOTextEntity]] = [:]
     @Published private(set) var semanticTriples: [UUID: [SEOTextSemanticTriple]] = [:]
+    @Published private(set) var googleNLPArtifacts: [UUID: [GoogleNLPDocumentArtifact]] = [:]
     @Published private(set) var trackedKeywords: [UUID: String] = [:]
     @Published private(set) var briefs: [UUID: String] = [:]
     @Published private(set) var aiOpinionReports: [UUID: String] = [:]
@@ -220,6 +221,7 @@ final class SEOTextAnalysisStore: ObservableObject {
     private let headingReportsFile: URL
     private let entitiesFile: URL
     private let semanticTriplesFile: URL
+    private let googleNLPArtifactsFile: URL
     private let trackedKeywordsFile: URL
     private let briefsFile: URL
     private let aiOpinionReportsFile: URL
@@ -239,6 +241,7 @@ final class SEOTextAnalysisStore: ObservableObject {
         headingReportsFile = directory.appendingPathComponent("seo-text-heading-ai-reports.json")
         entitiesFile = directory.appendingPathComponent("seo-text-entities.json")
         semanticTriplesFile = directory.appendingPathComponent("seo-text-semantic-triples.json")
+        googleNLPArtifactsFile = directory.appendingPathComponent("seo-text-google-nlp-artifacts.json")
         trackedKeywordsFile = directory.appendingPathComponent("seo-text-tracked-keywords.json")
         briefsFile = directory.appendingPathComponent("seo-text-content-briefs.json")
         aiOpinionReportsFile = directory.appendingPathComponent("seo-text-ai-opinions.json")
@@ -251,6 +254,7 @@ final class SEOTextAnalysisStore: ObservableObject {
         headingAIReports = (try? Data(contentsOf: headingReportsFile)).flatMap { try? JSONDecoder().decode([UUID: String].self, from: $0) } ?? [:]
         entities = (try? Data(contentsOf: entitiesFile)).flatMap { try? JSONDecoder().decode([UUID: [SEOTextEntity]].self, from: $0) } ?? [:]
         semanticTriples = (try? Data(contentsOf: semanticTriplesFile)).flatMap { try? JSONDecoder().decode([UUID: [SEOTextSemanticTriple]].self, from: $0) } ?? [:]
+        googleNLPArtifacts = (try? Data(contentsOf: googleNLPArtifactsFile)).flatMap { try? JSONDecoder().decode([UUID: [GoogleNLPDocumentArtifact]].self, from: $0) } ?? [:]
         trackedKeywords = (try? Data(contentsOf: trackedKeywordsFile)).flatMap { try? JSONDecoder().decode([UUID: String].self, from: $0) } ?? [:]
         briefs = (try? Data(contentsOf: briefsFile)).flatMap { try? JSONDecoder().decode([UUID: String].self, from: $0) } ?? [:]
         aiOpinionReports = (try? Data(contentsOf: aiOpinionReportsFile)).flatMap { try? JSONDecoder().decode([UUID: String].self, from: $0) } ?? [:]
@@ -269,13 +273,14 @@ final class SEOTextAnalysisStore: ObservableObject {
         var value = analysis; archiveSourceHTMLAndStrip(&value)
         analyses[index] = value; invalidateNGramCache(for: analysis.id); save()
     }
-    func remove(_ analysis: SEOTextAnalysis) { analyses.removeAll { $0.id == analysis.id }; headingAIReports.removeValue(forKey: analysis.id); entities.removeValue(forKey: analysis.id); semanticTriples.removeValue(forKey: analysis.id); trackedKeywords.removeValue(forKey: analysis.id); briefs.removeValue(forKey: analysis.id); aiOpinionReports.removeValue(forKey: analysis.id); aiOpinionOptions.removeValue(forKey: analysis.id); historySnapshots.removeValue(forKey: analysis.id); invalidateNGramCache(for: analysis.id); try? FileManager.default.removeItem(at: sourceHTMLDirectory.appendingPathComponent(analysis.id.uuidString, isDirectory: true)); save(); saveHeadingReports(); saveEntities(); saveSemanticTriples(); saveTrackedKeywords(); saveBriefs(); saveAIOpinionReports(); saveAIOpinionOptions(); saveHistorySnapshots() }
+    func remove(_ analysis: SEOTextAnalysis) { analyses.removeAll { $0.id == analysis.id }; headingAIReports.removeValue(forKey: analysis.id); entities.removeValue(forKey: analysis.id); semanticTriples.removeValue(forKey: analysis.id); googleNLPArtifacts.removeValue(forKey: analysis.id); trackedKeywords.removeValue(forKey: analysis.id); briefs.removeValue(forKey: analysis.id); aiOpinionReports.removeValue(forKey: analysis.id); aiOpinionOptions.removeValue(forKey: analysis.id); historySnapshots.removeValue(forKey: analysis.id); invalidateNGramCache(for: analysis.id); try? FileManager.default.removeItem(at: sourceHTMLDirectory.appendingPathComponent(analysis.id.uuidString, isDirectory: true)); save(); saveHeadingReports(); saveEntities(); saveSemanticTriples(); saveGoogleNLPArtifacts(); saveTrackedKeywords(); saveBriefs(); saveAIOpinionReports(); saveAIOpinionOptions(); saveHistorySnapshots() }
     func setHeadingAIReport(_ report: String, for analysisID: UUID) {
         headingAIReports[analysisID] = report
         saveHeadingReports()
     }
     func setEntities(_ values: [SEOTextEntity], for analysisID: UUID) { entities[analysisID] = values; saveEntities() }
     func setSemanticTriples(_ values: [SEOTextSemanticTriple], for analysisID: UUID) { semanticTriples[analysisID] = values; saveSemanticTriples() }
+    func setGoogleNLPArtifacts(_ values: [GoogleNLPDocumentArtifact], for analysisID: UUID) { googleNLPArtifacts[analysisID] = values; saveGoogleNLPArtifacts() }
     func setTrackedKeywords(_ value: String, for analysisID: UUID) { trackedKeywords[analysisID] = value; invalidateNGramCache(for: analysisID); saveTrackedKeywords() }
     func setBrief(_ value: String, for analysisID: UUID) { briefs[analysisID] = value; saveBriefs() }
 
@@ -613,6 +618,11 @@ final class SEOTextAnalysisStore: ObservableObject {
         guard let data = try? JSONEncoder().encode(semanticTriples) else { return }
         try? data.write(to: semanticTriplesFile, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: semanticTriplesFile.path)
+    }
+    private func saveGoogleNLPArtifacts() {
+        guard let data = try? JSONEncoder().encode(googleNLPArtifacts) else { return }
+        try? data.write(to: googleNLPArtifactsFile, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: googleNLPArtifactsFile.path)
     }
     private func saveTrackedKeywords() {
         guard let data = try? JSONEncoder().encode(trackedKeywords) else { return }
@@ -1628,17 +1638,19 @@ enum SEOTextSemanticTriplesAI {
 enum SEOTextSemanticTriplesIntegrationTest {
     static func run() async {
         let store = SEOTextAnalysisStore.shared
-        let names = ["Cosmetic dentistry ADW", "Виниры - Legstom"]
+        let names = ["Cosmetic dentistry ADW", "Виниры - Legstom", "Full mouth reconstruction ADW"]
         for name in names {
             guard let analysis = store.analyses.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
                 print("Semantic test: card not found: \(name)")
                 continue
             }
             print("Semantic test started: \(analysis.name)")
-            let result = await SEOTextSemanticTriplesAI.analyze(analysis) { processed, total, domain in
+            let result = await GoogleCloudNaturalLanguage.analyze(analysis) { processed, total, domain in
                 print("Semantic test \(analysis.name): \(processed)/\(total) · \(domain)")
             }
             if result.error.isEmpty {
+                store.setGoogleNLPArtifacts(result.artifacts, for: analysis.id)
+                store.setEntities(result.entities, for: analysis.id)
                 store.setSemanticTriples(result.triples, for: analysis.id)
                 print("Semantic test completed: \(analysis.name) · \(result.triples.count) normalized triples")
             } else {
@@ -2519,8 +2531,9 @@ struct SEOTextAnalysisView: View {
         let entityThreshold = min(max(1, analysis.entityMinimumIntersections ?? 2), max(1, analysis.includedCompetitorDocuments.count))
         let values = (store.entities[analysis.id] ?? []).filter { $0.competitorDocumentIDs.count >= entityThreshold }
         let triples = store.semanticTriples[analysis.id] ?? []
+        let googleArtifacts = store.googleNLPArtifacts[analysis.id] ?? []
         let competitorCount = max(1, analysis.includedCompetitorDocuments.count)
-        let threshold = min(max(1, analysis.minimumIntersections), competitorCount)
+        let threshold = min(max(2, analysis.minimumIntersections), competitorCount)
         let visibleTriples = triples.filter { $0.competitorDocumentIDs.count >= threshold }
         func localizedTripleStatus(_ status: String) -> String {
             switch status {
@@ -2536,9 +2549,9 @@ struct SEOTextAnalysisView: View {
         }
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Button(entitiesAIInProgress ? "Analyze Entities…" : "Analyze Entities") { analyzeEntities(analysis) }
+                Button(entitiesAIInProgress ? "Google NLP: Entities…" : "Google NLP: Entities") { analyzeEntities(analysis) }
                     .buttonStyle(.borderedProminent).disabled(entitiesAIInProgress || analysis.successfulDocuments.isEmpty)
-                Text("AI извлекает только сущности, реально встречающиеся в очищенных текстах; показаны при пересечении минимум \(entityThreshold) сайтов.").font(.caption).foregroundStyle(.secondary)
+                Text("Google Cloud Natural Language API извлекает сущности из очищенных текстов; показаны при пересечении минимум \(entityThreshold) сайтов.").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Text("\(values.count) сущностей").font(.caption).foregroundStyle(.secondary)
             }
@@ -2553,7 +2566,7 @@ struct SEOTextAnalysisView: View {
                 )
             }
             if values.isEmpty {
-                ContentUnavailableView("AI Entities", systemImage: "sparkles", description: Text("Нажмите Analyze Entities, чтобы получить сущности, типы, coverage, evidence и рекомендации."))
+                ContentUnavailableView("Google NLP Entities", systemImage: "sparkles", description: Text("Нажмите Google NLP: Entities, чтобы получить сущности, типы, coverage, evidence и рекомендации."))
                     .frame(maxWidth: .infinity, alignment: .topLeading)
             } else {
                 Table(values) {
@@ -2568,16 +2581,36 @@ struct SEOTextAnalysisView: View {
                     TableColumn("Recommendation") { Text($0.recommendation.isEmpty ? "—" : $0.recommendation).lineLimit(3) }.width(min: 180, ideal: 260)
                 }
             }
+            if !googleArtifacts.isEmpty {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack {
+                        Text("Google Cloud NLP · по сайтам").font(.headline)
+                        Spacer()
+                        Button("Export triples CSV") { SEOTextGoogleNLPExporter.exportCSV(analysis: analysis, artifacts: googleArtifacts, intersections: triples) }
+                        Button("Export raw JSON") { SEOTextGoogleNLPExporter.exportJSON(analysis: analysis, artifacts: googleArtifacts, intersections: triples) }
+                    }
+                    Text("Сущности, триплеты, синтаксические метки и полные ответы Google API сохранены локально. Пересечения учитывают два или более уникальных конкурента.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Table(googleArtifacts) {
+                        TableColumn("URL") { Text($0.url).lineLimit(2).help($0.url) }.width(min: 180, ideal: 280)
+                        TableColumn("Сущности") { Text($0.entities.map(\.name).joined(separator: " · ")).lineLimit(4) }.width(min: 220, ideal: 340)
+                        TableColumn("Собранные триплеты") { Text($0.triples.map { "\($0.subject) → \($0.predicate) → \($0.object)" }.joined(separator: "\n")).lineLimit(5) }.width(min: 250, ideal: 390)
+                        TableColumn("Пересечения") { artifact in
+                            Text(triples.filter { $0.competitorDocumentIDs.contains(artifact.documentID) && $0.competitorDocumentIDs.count >= 2 }.map { "\($0.subject) → \($0.predicate) → \($0.object)" }.joined(separator: "\n")).lineLimit(5)
+                        }.width(min: 240, ideal: 370)
+                    }.frame(minHeight: min(CGFloat(googleArtifacts.count) * 72 + 35, 350))
+                }
+            }
             Divider()
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Semantic Triples").font(.title3.weight(.semibold))
-                        Text("Связи Subject → Predicate → Object извлекаются из исходного текста, затем нормализуются AI. В расчёте — уникальные сайты.")
+                        Text("Связи Subject → Predicate → Object извлекаются из исходного текста Google Cloud Natural Language API. В расчёте — уникальные сайты.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(triplesAIInProgress ? "Анализируем связи…" : "Analyze Semantic Triples") { analyzeSemanticTriples(analysis) }
+                    Button(triplesAIInProgress ? "Google NLP: анализируем…" : "Google NLP: Triples") { analyzeSemanticTriples(analysis) }
                         .buttonStyle(.borderedProminent)
                         .disabled(triplesAIInProgress || analysis.successfulDocuments.isEmpty)
                 }
@@ -2853,7 +2886,7 @@ struct SEOTextAnalysisView: View {
         entitiesTotalDomains = analysis.successfulDocuments.count
         Task {
             await MainActor.run { entitiesStage = 2 }
-            let result = await SEOTextEntitiesAI.analyze(analysis) { processed, total, domain in
+            let result = await GoogleCloudNaturalLanguage.analyze(analysis) { processed, total, domain in
                 entitiesProcessedDomains = processed
                 entitiesTotalDomains = total
                 entitiesActiveDomain = domain
@@ -2862,7 +2895,12 @@ struct SEOTextAnalysisView: View {
                 entitiesStage = 2
             }
             await MainActor.run {
-                if result.error.isEmpty { store.setEntities(result.entities, for: analysis.id); entitiesStage = 4 }
+                if result.error.isEmpty {
+                    store.setGoogleNLPArtifacts(result.artifacts, for: analysis.id)
+                    store.setEntities(result.entities, for: analysis.id)
+                    store.setSemanticTriples(result.triples, for: analysis.id)
+                    entitiesStage = 4
+                }
                 else { entitiesError = result.error }
                 entitiesAIInProgress = false
             }
@@ -2877,7 +2915,7 @@ struct SEOTextAnalysisView: View {
         triplesTotalDomains = analysis.successfulDocuments.count + 1
         Task {
             await MainActor.run { triplesStage = 2 }
-            let result = await SEOTextSemanticTriplesAI.analyze(analysis) { processed, total, domain in
+            let result = await GoogleCloudNaturalLanguage.analyze(analysis) { processed, total, domain in
                 triplesProcessedDomains = processed
                 triplesTotalDomains = total
                 triplesActiveDomain = domain
@@ -2885,6 +2923,8 @@ struct SEOTextAnalysisView: View {
             }
             await MainActor.run {
                 if result.error.isEmpty {
+                    store.setGoogleNLPArtifacts(result.artifacts, for: analysis.id)
+                    store.setEntities(result.entities, for: analysis.id)
                     store.setSemanticTriples(result.triples, for: analysis.id)
                     triplesStage = 4
                 } else {
@@ -2934,6 +2974,50 @@ enum SEOTextBriefExporter {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         try? brief.write(to: url, atomically: true, encoding: .utf8)
     }
+}
+
+enum SEOTextGoogleNLPExporter {
+    @MainActor static func exportCSV(analysis: SEOTextAnalysis, artifacts: [GoogleNLPDocumentArtifact], intersections: [SEOTextSemanticTriple]) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Google-NLP-Triples-\(safeName(analysis.name)).csv"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.canCreateDirectories = true
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        var lines = ["URL,Entities,Subject,Predicate,Object,Sentence,Dependency,Intersection sites,Google raw response count"]
+        for artifact in artifacts {
+            let entities = artifact.entities.map(\.name).joined(separator: " | ")
+            if artifact.triples.isEmpty {
+                lines.append(csv([artifact.url, entities, "", "", "", "", "", "0", String(artifact.responses.count)]))
+            }
+            for triple in artifact.triples {
+                let keyCount = intersections.first { value in
+                    value.competitorDocumentIDs.contains(artifact.documentID) && value.subject.caseInsensitiveCompare(triple.subject) == .orderedSame && value.predicate.caseInsensitiveCompare(triple.predicate) == .orderedSame && value.object.caseInsensitiveCompare(triple.object) == .orderedSame
+                }?.competitorDocumentIDs.count ?? 0
+                lines.append(csv([artifact.url, entities, triple.subject, triple.predicate, triple.object, triple.sentence, triple.dependencyLabel, String(keyCount), String(artifact.responses.count)]))
+            }
+        }
+        try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    @MainActor static func exportJSON(analysis: SEOTextAnalysis, artifacts: [GoogleNLPDocumentArtifact], intersections: [SEOTextSemanticTriple]) {
+        struct Export: Codable { var analysis: SEOTextAnalysis; var perSite: [GoogleNLPDocumentArtifact]; var intersections: [SEOTextSemanticTriple] }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Google-NLP-Triples-\(safeName(analysis.name)).json"
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        guard panel.runModal() == .OK, let url = panel.url,
+              let data = try? JSONEncoder.pretty.encode(Export(analysis: analysis, perSite: artifacts, intersections: intersections)) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private static func safeName(_ value: String) -> String { value.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-") }
+    private static func csv(_ values: [String]) -> String { values.map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }.joined(separator: ",") }
+}
+
+private extension JSONEncoder {
+    static var pretty: JSONEncoder { let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; return encoder }
 }
 
 enum SEOTextAIOpinionExporter {

@@ -1650,6 +1650,128 @@ enum SEOTextSemanticTriplesAI {
         return (sortedTriples, "")
     }
 
+    /// Google Cloud NLP supplies dependable syntax-level candidates but does
+    /// not make semantic equivalence decisions.  This second stage retains
+    /// every original URL and sentence while asking the configured AI only to
+    /// group genuinely equivalent statements.  It deliberately runs in small
+    /// packets first, then makes one cross-packet merge.
+    static func normalizeGoogleArtifacts(
+        analysis: SEOTextAnalysis,
+        artifacts: [GoogleNLPDocumentArtifact],
+        progress: @escaping @MainActor (_ processed: Int, _ total: Int, _ stage: String) -> Void
+    ) async -> (triples: [SEOTextSemanticTriple], error: String) {
+        let documents = Dictionary(uniqueKeysWithValues: analysis.documents.map { ($0.id, $0) })
+        var rawByDocument: [UUID: [Extracted]] = [:]
+        for artifact in artifacts {
+            guard let document = documents[artifact.documentID] else { continue }
+            let values = artifact.triples.compactMap { triple -> Extracted? in
+                let subject = triple.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+                let predicate = triple.predicate.trimmingCharacters(in: .whitespacesAndNewlines)
+                let object = triple.object.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !subject.isEmpty, !predicate.isEmpty, !object.isEmpty else { return nil }
+                return Extracted(
+                    sourceID: triple.id.uuidString,
+                    documentID: document.id.uuidString,
+                    url: document.url,
+                    myWebsite: document.isOwnPage,
+                    subject: subject,
+                    predicate: predicate,
+                    object: object,
+                    sentence: String(triple.sentence.prefix(600))
+                )
+            }
+            // Google candidates were locally de-duplicated beforehand.  The
+            // cap protects the prompt while retaining the requested 60–100
+            // useful candidates per document.
+            rawByDocument[artifact.documentID] = Array(values.prefix(100))
+        }
+        let raw = rawByDocument.values.flatMap { $0 }
+        guard !raw.isEmpty else { return ([], "Google NLP не вернул кандидатов для нормализации.") }
+
+        let normalizerSystem = """
+        Ты нормализуешь семантические триплеты, извлечённые из страниц конкурентов. Верни СТРОГО валидный JSON без markdown: {"triples":[{"subject":"...","predicate":"...","object":"...","sourceIDs":["..."],"myWebsiteStatus":"Present|Absent|Partial|Contradicts|Not checked","recommendation":"..."}]}. Объединяй утверждения только при одинаковом фактическом смысле: учитывай синонимы, формы слов и перефразировки отношений. НЕ объединяй разные отрицания, числа, диапазоны, условия, ограничения, причинность или факты. Не создавай новых sourceIDs: каждый sourceID должен быть из входа, и все подтверждающие sourceIDs нужно сохранить. myWebsiteStatus отражает смысловое наличие связи на странице My Website. recommendation кратко объясняет, как раскрыть отсутствующую связь без выдумывания фактов.
+        """
+        let batches = stride(from: 0, to: raw.count, by: 80).map { Array(raw[$0..<min($0 + 80, raw.count)]) }
+        var intermediate: [NormalizationResponse.Item] = []
+        for (index, batch) in batches.enumerated() {
+            await progress(index + 1, batches.count + 1, "AI-нормализация пакета \(index + 1)/\(batches.count)")
+            guard let data = try? JSONEncoder().encode(batch), let json = String(data: data, encoding: .utf8) else {
+                return ([], "Не удалось подготовить пакет нормализации триплетов.")
+            }
+            let response = await SEOTextHeadingAI.request(
+                system: normalizerSystem,
+                user: "Основной запрос: \(analysis.mainQuery)\nДополнительные запросы: \(analysis.additionalQueries)\nРегион: \(analysis.region)\nКандидаты JSON:\n\(json)"
+            )
+            if response.hasPrefix("AI-анализ не") { return ([], response) }
+            guard let data = extractJSON(from: response), let decoded = try? JSONDecoder().decode(NormalizationResponse.self, from: data) else {
+                return ([], "AI вернул некорректный JSON при нормализации пакета \(index + 1).")
+            }
+            intermediate += decoded.triples
+        }
+        guard !intermediate.isEmpty, let data = try? JSONEncoder().encode(intermediate), let json = String(data: data, encoding: .utf8) else {
+            return ([], "AI не вернул нормализованные триплеты.")
+        }
+        await progress(batches.count + 1, batches.count + 1, "Финальное объединение триплетов")
+        let finalResponse = await SEOTextHeadingAI.request(
+            system: normalizerSystem,
+            user: "Основной запрос: \(analysis.mainQuery)\nДополнительные запросы: \(analysis.additionalQueries)\nУже нормализованные кандидаты JSON. Объедини эквивалентные записи между пакетами, не теряя sourceIDs:\n\(json.prefix(90_000))"
+        )
+        if finalResponse.hasPrefix("AI-анализ не") { return ([], finalResponse) }
+        guard let finalData = extractJSON(from: finalResponse), let decoded = try? JSONDecoder().decode(NormalizationResponse.self, from: finalData) else {
+            return ([], "AI вернул некорректный JSON при финальном объединении триплетов.")
+        }
+
+        let rawByID = Dictionary(uniqueKeysWithValues: raw.map { ($0.sourceID, $0) })
+        var normalized = decoded.triples.compactMap { item -> SEOTextSemanticTriple? in
+            let sources = Array(Set(item.sourceIDs)).compactMap { rawByID[$0] }
+            let subject = item.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+            let predicate = item.predicate.trimmingCharacters(in: .whitespacesAndNewlines)
+            let object = item.object.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !subject.isEmpty, !predicate.isEmpty, !object.isEmpty, !sources.isEmpty else { return nil }
+            let competitorIDs = Set(sources.filter { !$0.myWebsite }.compactMap { UUID(uuidString: $0.documentID) })
+            let ownSourceExists = sources.contains { $0.myWebsite }
+            let fallbackStatus = analysis.ownDocument == nil ? "Not checked" : (ownSourceExists ? "Present" : "Absent")
+            let requestedStatus = item.myWebsiteStatus ?? fallbackStatus
+            let validStatus = ["Present", "Absent", "Partial", "Contradicts", "Not checked"].contains(requestedStatus) ? requestedStatus : fallbackStatus
+            return SEOTextSemanticTriple(
+                subject: subject,
+                predicate: predicate,
+                object: object,
+                competitorDocumentIDs: Array(competitorIDs),
+                ownStatus: validStatus,
+                sources: sources.compactMap { source in
+                    guard let documentID = UUID(uuidString: source.documentID) else { return nil }
+                    return SEOTextSemanticTripleSource(documentID: documentID, url: source.url, sentence: source.sentence)
+                },
+                recommendation: item.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            )
+        }
+        // The model is instructed to retain every sourceID, but do not let a
+        // malformed/truncated response silently erase an auditable candidate.
+        // Unclaimed originals remain as one-source rows and simply will not
+        // satisfy the normal intersection threshold unless corroborated.
+        let claimedIDs = Set(normalized.flatMap(\.sources).map { source in
+            raw.first { $0.url == source.url && $0.sentence == source.sentence }?.sourceID ?? ""
+        }).subtracting([""])
+        for source in raw where !claimedIDs.contains(source.sourceID) {
+            guard let documentID = UUID(uuidString: source.documentID) else { continue }
+            normalized.append(SEOTextSemanticTriple(
+                subject: source.subject,
+                predicate: source.predicate,
+                object: source.object,
+                competitorDocumentIDs: source.myWebsite ? [] : [documentID],
+                ownStatus: analysis.ownDocument == nil ? "Not checked" : (source.myWebsite ? "Present" : "Absent"),
+                sources: [SEOTextSemanticTripleSource(documentID: documentID, url: source.url, sentence: source.sentence)],
+                recommendation: ""
+            ))
+        }
+        return (normalized.sorted {
+            $0.competitorDocumentIDs.count == $1.competitorDocumentIDs.count
+                ? "\($0.subject) \($0.predicate) \($0.object)" < "\($1.subject) \($1.predicate) \($1.object)"
+                : $0.competitorDocumentIDs.count > $1.competitorDocumentIDs.count
+        }, "")
+    }
+
     private static func extractJSON(from text: String) -> Data? {
         let cleaned = text.replacingOccurrences(of: "```json", with: "").replacingOccurrences(of: "```", with: "")
         guard let first = cleaned.firstIndex(of: "{"), let last = cleaned.lastIndex(of: "}") else { return nil }
@@ -3082,8 +3204,7 @@ struct SEOTextAnalysisView: View {
         triplesAIInProgress = true; triplesError = ""; triplesStage = 1
         triplesActiveDomain = ""
         triplesProcessedDomains = 0
-        // One final pass is used to normalize equivalent assertions.
-        triplesTotalDomains = analysis.successfulDocuments.count + 1
+        triplesTotalDomains = analysis.successfulDocuments.count
         Task {
             await MainActor.run { triplesStage = 2 }
             let result = await GoogleCloudNaturalLanguage.analyze(analysis) { processed, total, domain in
@@ -3093,8 +3214,26 @@ struct SEOTextAnalysisView: View {
                 triplesStage = 2
             }
             var aiRecommendations: [SEOTextAITripleRecommendation] = []
-            var aiError = ""
+            var normalizationError = ""
+            var normalizedTriples = result.triples
             if result.error.isEmpty {
+                await MainActor.run {
+                    triplesStage = 3
+                    triplesProcessedDomains = 0
+                    triplesTotalDomains = 1
+                    triplesActiveDomain = "Пакетная AI-нормализация"
+                }
+                let normalized = await SEOTextSemanticTriplesAI.normalizeGoogleArtifacts(analysis: analysis, artifacts: result.artifacts) { processed, total, stage in
+                    triplesProcessedDomains = processed
+                    triplesTotalDomains = total
+                    triplesActiveDomain = stage
+                    triplesStage = 3
+                }
+                if normalized.error.isEmpty, !normalized.triples.isEmpty {
+                    normalizedTriples = normalized.triples
+                } else {
+                    normalizationError = normalized.error
+                }
                 await MainActor.run {
                     aiTripleRecommendationsInProgress = true
                     aiTripleRecommendationsError = ""
@@ -3103,19 +3242,24 @@ struct SEOTextAnalysisView: View {
                     aiTripleRecommendationSource = "AI: \(source) · \(processed)/\(total)"
                 }
                 aiRecommendations = recommendationResult.0
-                aiError = recommendationResult.1
+                if !recommendationResult.1.isEmpty {
+                    normalizationError = [normalizationError, recommendationResult.1].filter { !$0.isEmpty }.joined(separator: " · ")
+                }
             }
             await MainActor.run {
                 if result.error.isEmpty {
                     store.setGoogleNLPArtifacts(result.artifacts, for: analysis.id)
                     store.setEntities(result.entities, for: analysis.id)
-                    store.setSemanticTriples(result.triples, for: analysis.id)
-                    if aiError.isEmpty { store.setAITripleRecommendations(aiRecommendations, for: analysis.id) }
+                    store.setSemanticTriples(normalizedTriples, for: analysis.id)
+                    if !aiRecommendations.isEmpty { store.setAITripleRecommendations(aiRecommendations, for: analysis.id) }
                     triplesStage = 4
                 } else {
                     triplesError = result.error
                 }
-                aiTripleRecommendationsError = aiError
+                // A normalization failure does not discard auditable Google
+                // candidates: the UI shows the exact-match fallback and the
+                // user can rerun the analysis once the configured AI is ready.
+                triplesError = normalizationError
                 aiTripleRecommendationsInProgress = false
                 triplesAIInProgress = false
             }

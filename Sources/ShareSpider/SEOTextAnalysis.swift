@@ -104,6 +104,9 @@ struct SEOTextAutomationTask: Codable, Sendable {
 struct SEOTextEntity: Codable, Hashable, Identifiable, Sendable {
     var id = UUID()
     var name = ""
+    /// Google Knowledge Graph MID when Cloud NLP supplied one. Ordinary
+    /// common-noun entities intentionally have no synthetic external ID.
+    var googleKnowledgeGraphID: String? = nil
     var type = "Other"
     var relevance = "Review Required"
     var status = "Review Required"
@@ -2570,7 +2573,14 @@ struct SEOTextAnalysisView: View {
                     .frame(maxWidth: .infinity, alignment: .topLeading)
             } else {
                 Table(values) {
-                    TableColumn("Entity") { Text($0.name).fontWeight(.semibold) }.width(min: 160, ideal: 220)
+                    TableColumn("Entity") { entity in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entity.name).fontWeight(.semibold)
+                            if let googleID = entity.googleKnowledgeGraphID, !googleID.isEmpty {
+                                Text(googleID).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
+                            }
+                        }
+                    }.width(min: 160, ideal: 220)
                     TableColumn("Type") { Text($0.type) }.width(105)
                     TableColumn("Relevance") { Text($0.relevance) }.width(120)
                     TableColumn("Competitors") { Text("\($0.competitorDocumentIDs.count)/\(competitorCount)") }.width(92)
@@ -2593,7 +2603,11 @@ struct SEOTextAnalysisView: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Table(googleArtifacts) {
                         TableColumn("URL") { Text($0.url).lineLimit(2).help($0.url) }.width(min: 180, ideal: 280)
-                        TableColumn("Сущности") { Text($0.entities.map(\.name).joined(separator: " · ")).lineLimit(4) }.width(min: 220, ideal: 340)
+                        TableColumn("Сущности") { artifact in
+                            Text(artifact.entities.map { entity in
+                                entity.googleKnowledgeGraphID.map { "\(entity.name) [\($0)]" } ?? entity.name
+                            }.joined(separator: " · ")).lineLimit(4)
+                        }.width(min: 220, ideal: 340)
                         TableColumn("Собранные триплеты") { Text($0.triples.map { "\($0.subject) → \($0.predicate) → \($0.object)" }.joined(separator: "\n")).lineLimit(5) }.width(min: 250, ideal: 390)
                         TableColumn("Пересечения") { artifact in
                             Text(triples.filter { $0.competitorDocumentIDs.contains(artifact.documentID) && $0.competitorDocumentIDs.count >= 2 }.map { "\($0.subject) → \($0.predicate) → \($0.object)" }.joined(separator: "\n")).lineLimit(5)
@@ -2984,17 +2998,18 @@ enum SEOTextGoogleNLPExporter {
         panel.canCreateDirectories = true
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        var lines = ["URL,Entities,Subject,Predicate,Object,Sentence,Dependency,Intersection sites,Google raw response count"]
+        var lines = ["URL,Entities,Google Knowledge Graph IDs,Subject,Predicate,Object,Sentence,Dependency,Intersection sites,Google raw response count"]
         for artifact in artifacts {
             let entities = artifact.entities.map(\.name).joined(separator: " | ")
+            let googleIDs = artifact.entities.compactMap(\.googleKnowledgeGraphID).joined(separator: " | ")
             if artifact.triples.isEmpty {
-                lines.append(csv([artifact.url, entities, "", "", "", "", "", "0", String(artifact.responses.count)]))
+                lines.append(csv([artifact.url, entities, googleIDs, "", "", "", "", "", "0", String(artifact.responses.count)]))
             }
             for triple in artifact.triples {
                 let keyCount = intersections.first { value in
                     value.competitorDocumentIDs.contains(artifact.documentID) && value.subject.caseInsensitiveCompare(triple.subject) == .orderedSame && value.predicate.caseInsensitiveCompare(triple.predicate) == .orderedSame && value.object.caseInsensitiveCompare(triple.object) == .orderedSame
                 }?.competitorDocumentIDs.count ?? 0
-                lines.append(csv([artifact.url, entities, triple.subject, triple.predicate, triple.object, triple.sentence, triple.dependencyLabel, String(keyCount), String(artifact.responses.count)]))
+                lines.append(csv([artifact.url, entities, googleIDs, triple.subject, triple.predicate, triple.object, triple.sentence, triple.dependencyLabel, String(keyCount), String(artifact.responses.count)]))
             }
         }
         try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)

@@ -33,6 +33,9 @@ struct GoogleNLPDocumentArtifact: Codable, Hashable, Identifiable {
 struct GoogleNLPEntityArtifact: Codable, Hashable, Identifiable {
     var id = UUID()
     var name: String
+    /// `metadata.mid` is supplied only for entities Google can resolve to its
+    /// Knowledge Graph. It is absent for ordinary concepts by design.
+    var googleKnowledgeGraphID: String? = nil
     var type: String
     var salience: Double
     var mentions: [String]
@@ -115,8 +118,10 @@ enum GoogleCloudNaturalLanguage {
             guard let name = value["name"] as? String, !name.isEmpty else { return nil }
             let type = value["type"] as? String ?? "OTHER"
             let salience = value["salience"] as? Double ?? 0
+            let googleKnowledgeGraphID = ((value["metadata"] as? [String: Any])?["mid"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             let mentions = (value["mentions"] as? [[String: Any]] ?? []).compactMap { ($0["text"] as? [String: Any])?["content"] as? String }
-            return GoogleNLPEntityArtifact(name: name, type: type, salience: salience, mentions: Array(Set(mentions)).prefix(8).map { $0 })
+            return GoogleNLPEntityArtifact(name: name, googleKnowledgeGraphID: googleKnowledgeGraphID?.isEmpty == false ? googleKnowledgeGraphID : nil, type: type, salience: salience, mentions: Array(Set(mentions)).prefix(8).map { $0 })
         }
     }
 
@@ -159,6 +164,7 @@ enum GoogleCloudNaturalLanguage {
         for artifact in artifacts { for item in artifact.entities {
             let key = canonical(item.name)
             var current = result[key] ?? SEOTextEntity(name: item.name, type: item.type, relevance: item.salience >= 0.1 ? "Core" : "Supporting", status: item.salience >= 0.1 ? "Core" : "Supporting")
+            if current.googleKnowledgeGraphID == nil, let googleID = item.googleKnowledgeGraphID { current.googleKnowledgeGraphID = googleID }
             if !own.contains(artifact.documentID) { current.competitorDocumentIDs = Array(Set(current.competitorDocumentIDs + [artifact.documentID])) } else { current.presentOnMyWebsite = true }
             current.evidence = Array(Set(current.evidence + item.mentions)).prefix(8).map { $0 }
             result[key] = current

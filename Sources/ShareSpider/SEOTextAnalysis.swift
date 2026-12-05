@@ -137,6 +137,19 @@ struct SEOTextSemanticTriple: Codable, Hashable, Identifiable, Sendable {
     var recommendation = ""
 }
 
+/// A source-backed relation selected by the configured AI provider. The model
+/// returns an existing triple ID, so it cannot invent a new fact.
+struct SEOTextAITripleRecommendation: Codable, Hashable, Identifiable, Sendable {
+    var id = UUID()
+    var sourceDocumentID: UUID
+    var sourceURL: String
+    var subject: String
+    var predicate: String
+    var object: String
+    var reason = ""
+    var priority = "Recommended"
+}
+
 struct SEOTextAIOpinionOptions: Codable, Hashable, Sendable {
     var includeNGrams = true
     var includeTextMetrics = true
@@ -214,6 +227,7 @@ final class SEOTextAnalysisStore: ObservableObject {
     @Published private(set) var entities: [UUID: [SEOTextEntity]] = [:]
     @Published private(set) var semanticTriples: [UUID: [SEOTextSemanticTriple]] = [:]
     @Published private(set) var googleNLPArtifacts: [UUID: [GoogleNLPDocumentArtifact]] = [:]
+    @Published private(set) var aiTripleRecommendations: [UUID: [SEOTextAITripleRecommendation]] = [:]
     @Published private(set) var trackedKeywords: [UUID: String] = [:]
     @Published private(set) var briefs: [UUID: String] = [:]
     @Published private(set) var aiOpinionReports: [UUID: String] = [:]
@@ -225,6 +239,7 @@ final class SEOTextAnalysisStore: ObservableObject {
     private let entitiesFile: URL
     private let semanticTriplesFile: URL
     private let googleNLPArtifactsFile: URL
+    private let aiTripleRecommendationsFile: URL
     private let trackedKeywordsFile: URL
     private let briefsFile: URL
     private let aiOpinionReportsFile: URL
@@ -245,6 +260,7 @@ final class SEOTextAnalysisStore: ObservableObject {
         entitiesFile = directory.appendingPathComponent("seo-text-entities.json")
         semanticTriplesFile = directory.appendingPathComponent("seo-text-semantic-triples.json")
         googleNLPArtifactsFile = directory.appendingPathComponent("seo-text-google-nlp-artifacts.json")
+        aiTripleRecommendationsFile = directory.appendingPathComponent("seo-text-ai-triple-recommendations.json")
         trackedKeywordsFile = directory.appendingPathComponent("seo-text-tracked-keywords.json")
         briefsFile = directory.appendingPathComponent("seo-text-content-briefs.json")
         aiOpinionReportsFile = directory.appendingPathComponent("seo-text-ai-opinions.json")
@@ -258,6 +274,7 @@ final class SEOTextAnalysisStore: ObservableObject {
         entities = (try? Data(contentsOf: entitiesFile)).flatMap { try? JSONDecoder().decode([UUID: [SEOTextEntity]].self, from: $0) } ?? [:]
         semanticTriples = (try? Data(contentsOf: semanticTriplesFile)).flatMap { try? JSONDecoder().decode([UUID: [SEOTextSemanticTriple]].self, from: $0) } ?? [:]
         googleNLPArtifacts = (try? Data(contentsOf: googleNLPArtifactsFile)).flatMap { try? JSONDecoder().decode([UUID: [GoogleNLPDocumentArtifact]].self, from: $0) } ?? [:]
+        aiTripleRecommendations = (try? Data(contentsOf: aiTripleRecommendationsFile)).flatMap { try? JSONDecoder().decode([UUID: [SEOTextAITripleRecommendation]].self, from: $0) } ?? [:]
         trackedKeywords = (try? Data(contentsOf: trackedKeywordsFile)).flatMap { try? JSONDecoder().decode([UUID: String].self, from: $0) } ?? [:]
         briefs = (try? Data(contentsOf: briefsFile)).flatMap { try? JSONDecoder().decode([UUID: String].self, from: $0) } ?? [:]
         aiOpinionReports = (try? Data(contentsOf: aiOpinionReportsFile)).flatMap { try? JSONDecoder().decode([UUID: String].self, from: $0) } ?? [:]
@@ -276,7 +293,7 @@ final class SEOTextAnalysisStore: ObservableObject {
         var value = analysis; archiveSourceHTMLAndStrip(&value)
         analyses[index] = value; invalidateNGramCache(for: analysis.id); save()
     }
-    func remove(_ analysis: SEOTextAnalysis) { analyses.removeAll { $0.id == analysis.id }; headingAIReports.removeValue(forKey: analysis.id); entities.removeValue(forKey: analysis.id); semanticTriples.removeValue(forKey: analysis.id); googleNLPArtifacts.removeValue(forKey: analysis.id); trackedKeywords.removeValue(forKey: analysis.id); briefs.removeValue(forKey: analysis.id); aiOpinionReports.removeValue(forKey: analysis.id); aiOpinionOptions.removeValue(forKey: analysis.id); historySnapshots.removeValue(forKey: analysis.id); invalidateNGramCache(for: analysis.id); try? FileManager.default.removeItem(at: sourceHTMLDirectory.appendingPathComponent(analysis.id.uuidString, isDirectory: true)); save(); saveHeadingReports(); saveEntities(); saveSemanticTriples(); saveGoogleNLPArtifacts(); saveTrackedKeywords(); saveBriefs(); saveAIOpinionReports(); saveAIOpinionOptions(); saveHistorySnapshots() }
+    func remove(_ analysis: SEOTextAnalysis) { analyses.removeAll { $0.id == analysis.id }; headingAIReports.removeValue(forKey: analysis.id); entities.removeValue(forKey: analysis.id); semanticTriples.removeValue(forKey: analysis.id); googleNLPArtifacts.removeValue(forKey: analysis.id); aiTripleRecommendations.removeValue(forKey: analysis.id); trackedKeywords.removeValue(forKey: analysis.id); briefs.removeValue(forKey: analysis.id); aiOpinionReports.removeValue(forKey: analysis.id); aiOpinionOptions.removeValue(forKey: analysis.id); historySnapshots.removeValue(forKey: analysis.id); invalidateNGramCache(for: analysis.id); try? FileManager.default.removeItem(at: sourceHTMLDirectory.appendingPathComponent(analysis.id.uuidString, isDirectory: true)); save(); saveHeadingReports(); saveEntities(); saveSemanticTriples(); saveGoogleNLPArtifacts(); saveAITripleRecommendations(); saveTrackedKeywords(); saveBriefs(); saveAIOpinionReports(); saveAIOpinionOptions(); saveHistorySnapshots() }
     func setHeadingAIReport(_ report: String, for analysisID: UUID) {
         headingAIReports[analysisID] = report
         saveHeadingReports()
@@ -284,6 +301,7 @@ final class SEOTextAnalysisStore: ObservableObject {
     func setEntities(_ values: [SEOTextEntity], for analysisID: UUID) { entities[analysisID] = values; saveEntities() }
     func setSemanticTriples(_ values: [SEOTextSemanticTriple], for analysisID: UUID) { semanticTriples[analysisID] = values; saveSemanticTriples() }
     func setGoogleNLPArtifacts(_ values: [GoogleNLPDocumentArtifact], for analysisID: UUID) { googleNLPArtifacts[analysisID] = values; saveGoogleNLPArtifacts() }
+    func setAITripleRecommendations(_ values: [SEOTextAITripleRecommendation], for analysisID: UUID) { aiTripleRecommendations[analysisID] = values; saveAITripleRecommendations() }
     func setTrackedKeywords(_ value: String, for analysisID: UUID) { trackedKeywords[analysisID] = value; invalidateNGramCache(for: analysisID); saveTrackedKeywords() }
     func setBrief(_ value: String, for analysisID: UUID) { briefs[analysisID] = value; saveBriefs() }
 
@@ -626,6 +644,11 @@ final class SEOTextAnalysisStore: ObservableObject {
         guard let data = try? JSONEncoder().encode(googleNLPArtifacts) else { return }
         try? data.write(to: googleNLPArtifactsFile, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: googleNLPArtifactsFile.path)
+    }
+    private func saveAITripleRecommendations() {
+        guard let data = try? JSONEncoder().encode(aiTripleRecommendations) else { return }
+        try? data.write(to: aiTripleRecommendationsFile, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: aiTripleRecommendationsFile.path)
     }
     private func saveTrackedKeywords() {
         guard let data = try? JSONEncoder().encode(trackedKeywords) else { return }
@@ -1634,6 +1657,67 @@ enum SEOTextSemanticTriplesAI {
     }
 }
 
+/// Editorial selection is deliberately a second pass. Google NLP proves that
+/// a relation occurs in a source; the configured AI provider only selects
+/// relevant existing source IDs for the article intent.
+enum SEOTextTripleRecommendationAI {
+    private struct Candidate: Encodable { var id: UUID; var triple: String; var evidence: String }
+    private struct Response: Decodable {
+        struct Item: Decodable { var id: UUID; var reason: String?; var priority: String? }
+        var recommendations: [Item]
+    }
+
+    static func analyze(
+        analysis: SEOTextAnalysis,
+        artifacts: [GoogleNLPDocumentArtifact],
+        progress: @escaping @MainActor (_ processed: Int, _ total: Int, _ source: String) -> Void
+    ) async -> ([SEOTextAITripleRecommendation], String) {
+        let sources = artifacts.filter { artifact in
+            guard let document = analysis.documents.first(where: { $0.id == artifact.documentID }) else { return false }
+            return !document.isOwnPage && !artifact.triples.isEmpty
+        }
+        guard !sources.isEmpty else { return ([], "Сначала извлеките триплеты хотя бы у одного конкурента.") }
+        let system = """
+        Ты редактор SEO-статьи. Отбирай полезные смысловые связи для статьи строго из переданных кандидатов одного сайта. Не придумывай триплеты и возвращай только id из списка. Отбрасывай отзывы, меню, призывы, вопросы-заголовки, имена сотрудников и бренды конкурентов. Предпочитай услуги, состав работ, цены, гарантии, условия, причины и следствия. Верни строго JSON: {\"recommendations\":[{\"id\":\"UUID\",\"reason\":\"кратко\",\"priority\":\"High|Recommended|Optional\"}]}. Не более 12 элементов.
+        """
+        var output: [SEOTextAITripleRecommendation] = []
+        for (index, artifact) in sources.enumerated() {
+            let host = URL(string: artifact.url)?.host ?? artifact.url
+            await progress(index + 1, sources.count, host)
+            let candidates = artifact.triples.map { Candidate(id: $0.id, triple: "\($0.subject) → \($0.predicate) → \($0.object)", evidence: $0.sentence) }
+            guard let data = try? JSONEncoder().encode(candidates), let json = String(data: data, encoding: .utf8) else { continue }
+            let user = "Основной ключ: \(analysis.mainQuery)\nДополнительные ключи: \(analysis.additionalQueries)\nЯзык: \(analysis.language)\nРегион: \(analysis.region)\nИсточник: \(artifact.url)\nКандидаты:\n\(json.prefix(70_000))"
+            let answer = await SEOTextHeadingAI.request(system: system, user: user)
+            if answer.hasPrefix("AI-анализ не") { return ([], answer) }
+            guard let responseData = extractJSON(answer), let decoded = try? JSONDecoder().decode(Response.self, from: responseData) else {
+                return ([], "AI вернул некорректный список рекомендаций для \(host).")
+            }
+            let byID = Dictionary(uniqueKeysWithValues: artifact.triples.map { ($0.id, $0) })
+            for item in decoded.recommendations.prefix(12) {
+                guard let triple = byID[item.id] else { continue }
+                output.append(SEOTextAITripleRecommendation(
+                    sourceDocumentID: artifact.documentID, sourceURL: artifact.url,
+                    subject: triple.subject, predicate: triple.predicate, object: triple.object,
+                    reason: item.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Соответствует интенту ключевых запросов.",
+                    priority: item.priority?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Recommended"
+                ))
+            }
+        }
+        var seen = Set<String>()
+        let unique = output.filter {
+            let key = GoogleCloudNaturalLanguage.tripleKey(subject: $0.subject, predicate: $0.predicate, object: $0.object)
+            return seen.insert(key).inserted
+        }
+        return (unique, "")
+    }
+
+    private static func extractJSON(_ text: String) -> Data? {
+        let cleaned = text.replacingOccurrences(of: "```json", with: "").replacingOccurrences(of: "```", with: "")
+        guard let first = cleaned.firstIndex(of: "{"), let last = cleaned.lastIndex(of: "}") else { return nil }
+        return String(cleaned[first...last]).data(using: .utf8)
+    }
+}
+
 /// Development integration test for the two long-lived sample cards. It is
 /// intentionally available only via `--semantic-triples-test`; normal users
 /// always start this work from the AI Entities screen.
@@ -2016,6 +2100,9 @@ struct SEOTextAnalysisView: View {
     @State private var triplesActiveDomain = ""
     @State private var triplesProcessedDomains = 0
     @State private var triplesTotalDomains = 0
+    @State private var aiTripleRecommendationsInProgress = false
+    @State private var aiTripleRecommendationsError = ""
+    @State private var aiTripleRecommendationSource = ""
     @State private var showTrackedKeywords = false
     @State private var showBrief = false
     @State private var showDocuments = false
@@ -2537,10 +2624,19 @@ struct SEOTextAnalysisView: View {
         let triples = store.semanticTriples[analysis.id] ?? []
         let googleArtifacts = store.googleNLPArtifacts[analysis.id] ?? []
         let tripleUsageRows = GoogleCloudNaturalLanguage.tripleUsageRows(artifacts: googleArtifacts, documents: analysis.documents)
-        let displayedTripleUsageRows = showOnlyUnusedTriples ? tripleUsageRows.filter { !$0.usedOnOwnWebsite } : tripleUsageRows
         let competitorCount = max(1, analysis.includedCompetitorDocuments.count)
         let threshold = min(max(2, analysis.minimumIntersections), competitorCount)
         let visibleTriples = triples.filter { $0.competitorDocumentIDs.count >= threshold }
+        let hasOwnText = analysis.ownDocument != nil
+        let displayedTripleUsageRows = hasOwnText && showOnlyUnusedTriples ? tripleUsageRows.filter { !$0.usedOnOwnWebsite } : tripleUsageRows
+        let ownTripleKeys = GoogleCloudNaturalLanguage.ownTripleKeys(artifacts: googleArtifacts, documents: analysis.documents)
+        let aiRecommendedTriples = store.aiTripleRecommendations[analysis.id] ?? []
+        let missingConsensusTriples = hasOwnText ? visibleTriples.filter { $0.ownStatus != "Present" } : visibleTriples
+        let missingAITriples = hasOwnText ? aiRecommendedTriples.filter {
+            !ownTripleKeys.contains(GoogleCloudNaturalLanguage.tripleKey(subject: $0.subject, predicate: $0.predicate, object: $0.object))
+        } : aiRecommendedTriples
+        let presentConsensusCount = visibleTriples.count - missingConsensusTriples.count
+        let presentAIRecommendationCount = aiRecommendedTriples.count - missingAITriples.count
         func localizedTripleStatus(_ status: String) -> String {
             switch status {
             case "Present": return "Присутствует"
@@ -2618,7 +2714,10 @@ struct SEOTextAnalysisView: View {
                     }.frame(minHeight: min(CGFloat(googleArtifacts.count) * 72 + 35, 350))
                 }
             }
-            if !tripleUsageRows.isEmpty {
+            // This is a comparison diagnostic.  A new article has no text to
+            // compare with, so its first result must be the knowledge graph
+            // rather than a misleading list of “not used” triples.
+            if hasOwnText && !tripleUsageRows.isEmpty {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack {
                         Text("Триплеты конкурентов").font(.headline)
@@ -2648,17 +2747,25 @@ struct SEOTextAnalysisView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Semantic Triples").font(.title3.weight(.semibold))
-                        Text("Связи Subject → Predicate → Object извлекаются из исходного текста Google Cloud Natural Language API. В расчёте — уникальные сайты.")
+                        Text(hasOwnText ? "Недостающие смысловые связи" : "Граф знаний новой статьи").font(.title3.weight(.semibold))
+                        Text(hasOwnText ? "Сверху — подтверждённые конкурентами отсутствующие связи, ниже — отдельные рекомендации AI." : "Сверху закреплены связи, подтверждённые конкурентами; ниже — дополнительный отбор AI.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
+                    Button(aiTripleRecommendationsInProgress ? "AI отбирает…" : "AI рекомендации") { recommendTriples(analysis) }
+                        .disabled(aiTripleRecommendationsInProgress || googleArtifacts.isEmpty)
                     Button(triplesAIInProgress ? "Google NLP: анализируем…" : "Google NLP: Triples") { analyzeSemanticTriples(analysis) }
                         .buttonStyle(.borderedProminent)
                         .disabled(triplesAIInProgress || analysis.successfulDocuments.isEmpty)
                 }
                 Text("Порог: минимум \(threshold) из \(competitorCount) конкурентов (задаётся полем «Минимум пересечений»).")
                     .font(.caption).foregroundStyle(.secondary)
+                if hasOwnText {
+                    HStack(spacing: 16) {
+                        Text("Консенсус: есть \(presentConsensusCount) из \(visibleTriples.count)")
+                        Text("AI-рекомендации: есть \(presentAIRecommendationCount) из \(aiRecommendedTriples.count)")
+                    }.font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                }
                 if !triplesError.isEmpty { Text(triplesError).font(.caption).foregroundStyle(.red) }
                 if triplesAIInProgress || triplesStage == 4 {
                     aiPipeline(stage: triplesStage, error: triplesError, activeDomain: triplesActiveDomain, processedDomains: triplesProcessedDomains, totalDomains: triplesTotalDomains)
@@ -2666,10 +2773,13 @@ struct SEOTextAnalysisView: View {
                 if triples.isEmpty {
                     ContentUnavailableView("Semantic Triples", systemImage: "point.3.connected.trianglepath.dotted", description: Text("Запустите анализ, чтобы увидеть нормализованные смысловые связи, их источники и проверку своего текста."))
                         .frame(maxWidth: .infinity, alignment: .topLeading)
-                } else if visibleTriples.isEmpty {
-                    Text("Нет триплетов, достигших текущего порога \(threshold) уникальных конкурентов.").foregroundStyle(.secondary)
+                } else if missingConsensusTriples.isEmpty {
+                    Text(hasOwnText
+                         ? "Все \(visibleTriples.count) подтверждённых конкурентами связей уже есть в анализируемом тексте."
+                         : "Нет триплетов, достигших текущего порога \(threshold) уникальных конкурентов.")
+                        .foregroundStyle(.secondary)
                 } else {
-                    Table(visibleTriples) {
+                    Table(missingConsensusTriples) {
                         TableColumn("Субъект") { Text($0.subject).fontWeight(.semibold) }.width(min: 130, ideal: 180)
                         TableColumn("Отношение") { Text($0.predicate) }.width(min: 140, ideal: 190)
                         TableColumn("Объект") { Text($0.object) }.width(min: 160, ideal: 240)
@@ -2681,7 +2791,25 @@ struct SEOTextAnalysisView: View {
                         }.width(min: 260, ideal: 400)
                         TableColumn("Рекомендация") { Text($0.recommendation.isEmpty ? "—" : $0.recommendation).lineLimit(3) }.width(min: 180, ideal: 270)
                     }
-                    .frame(minHeight: min(CGFloat(visibleTriples.count) * 54 + 36, 430))
+                    .frame(minHeight: min(CGFloat(missingConsensusTriples.count) * 54 + 36, 430))
+                }
+                Divider()
+                HStack {
+                    Text("Рекомендовано AI").font(.headline)
+                    if aiTripleRecommendationsInProgress { ProgressView().controlSize(.small); Text(aiTripleRecommendationSource).font(.caption).foregroundStyle(.secondary) }
+                    Spacer()
+                    Text("\(missingAITriples.count)").font(.caption).foregroundStyle(.secondary)
+                }
+                if !aiTripleRecommendationsError.isEmpty { Text(aiTripleRecommendationsError).font(.caption).foregroundStyle(.orange) }
+                if missingAITriples.isEmpty && !aiTripleRecommendationsInProgress {
+                    Text(hasOwnText ? "AI не нашёл дополнительных отсутствующих связей или рекомендация ещё не запускалась." : "AI-рекомендации ещё не сформированы.").font(.caption).foregroundStyle(.secondary)
+                } else if !missingAITriples.isEmpty {
+                    Table(missingAITriples) {
+                        TableColumn("Источник") { Text($0.sourceURL).lineLimit(2).help($0.sourceURL) }.width(min: 200, ideal: 300)
+                        TableColumn("Триплет") { Text("\($0.subject) → \($0.predicate) → \($0.object)").lineLimit(3) }.width(min: 270, ideal: 420)
+                        TableColumn("Приоритет") { Text($0.priority) }.width(110)
+                        TableColumn("Почему AI") { Text($0.reason).lineLimit(3) }.width(min: 200, ideal: 340)
+                    }.frame(minHeight: min(CGFloat(missingAITriples.count) * 54 + 36, 400))
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .topLeading)
@@ -2964,16 +3092,50 @@ struct SEOTextAnalysisView: View {
                 triplesActiveDomain = domain
                 triplesStage = 2
             }
+            var aiRecommendations: [SEOTextAITripleRecommendation] = []
+            var aiError = ""
+            if result.error.isEmpty {
+                await MainActor.run {
+                    aiTripleRecommendationsInProgress = true
+                    aiTripleRecommendationsError = ""
+                }
+                let recommendationResult = await SEOTextTripleRecommendationAI.analyze(analysis: analysis, artifacts: result.artifacts) { processed, total, source in
+                    aiTripleRecommendationSource = "AI: \(source) · \(processed)/\(total)"
+                }
+                aiRecommendations = recommendationResult.0
+                aiError = recommendationResult.1
+            }
             await MainActor.run {
                 if result.error.isEmpty {
                     store.setGoogleNLPArtifacts(result.artifacts, for: analysis.id)
                     store.setEntities(result.entities, for: analysis.id)
                     store.setSemanticTriples(result.triples, for: analysis.id)
+                    if aiError.isEmpty { store.setAITripleRecommendations(aiRecommendations, for: analysis.id) }
                     triplesStage = 4
                 } else {
                     triplesError = result.error
                 }
+                aiTripleRecommendationsError = aiError
+                aiTripleRecommendationsInProgress = false
                 triplesAIInProgress = false
+            }
+        }
+    }
+
+    private func recommendTriples(_ analysis: SEOTextAnalysis) {
+        let artifacts = store.googleNLPArtifacts[analysis.id] ?? []
+        guard !artifacts.isEmpty else { return }
+        aiTripleRecommendationsInProgress = true
+        aiTripleRecommendationsError = ""
+        aiTripleRecommendationSource = ""
+        Task {
+            let result = await SEOTextTripleRecommendationAI.analyze(analysis: analysis, artifacts: artifacts) { processed, total, source in
+                aiTripleRecommendationSource = "AI: \(source) · \(processed)/\(total)"
+            }
+            await MainActor.run {
+                if result.1.isEmpty { store.setAITripleRecommendations(result.0, for: analysis.id) }
+                else { aiTripleRecommendationsError = result.1 }
+                aiTripleRecommendationsInProgress = false
             }
         }
     }

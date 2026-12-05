@@ -195,7 +195,11 @@ enum GoogleCloudNaturalLanguage {
     }
 
     static func tripleKey(_ triple: GoogleNLPTripleArtifact) -> String {
-        canonical(triple.subject) + "|" + canonical(triple.predicate) + "|" + canonical(triple.object)
+        tripleKey(subject: triple.subject, predicate: triple.predicate, object: triple.object)
+    }
+
+    static func tripleKey(subject: String, predicate: String, object: String) -> String {
+        canonical(subject) + "|" + canonical(predicate) + "|" + canonical(object)
     }
 
     static func ownTripleKeys(artifacts: [GoogleNLPDocumentArtifact], documents: [SEOTextAnalysisDocument]) -> Set<String> {

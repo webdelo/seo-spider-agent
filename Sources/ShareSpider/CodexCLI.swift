@@ -30,7 +30,7 @@ enum CodexCLI {
 
             process.executableURL = executable
             process.arguments = [
-                "exec", "--sandbox", "danger-full-access",
+                "exec", "-c", "model_reasoning_effort=low", "--sandbox", "danger-full-access",
                 "--skip-git-repo-check", "--ephemeral",
                 "--output-last-message", resultURL.path,
                 prompt
@@ -39,6 +39,11 @@ enum CodexCLI {
             // drains eventually fills and blocks the child process forever;
             // a temporary file both prevents that and preserves a useful
             // quota/authentication diagnostic for the UI.
+            // `codex exec` otherwise also attempts to read an additional
+            // prompt from the host application's stdin.  A bundled macOS app
+            // has no interactive stdin, which made long structured prompts
+            // terminate before the JSON answer was written.
+            process.standardInput = FileHandle.nullDevice
             process.standardOutput = FileHandle.nullDevice
             FileManager.default.createFile(atPath: diagnosticsURL.path, contents: nil)
             let diagnosticsHandle = try? FileHandle(forWritingTo: diagnosticsURL)
@@ -55,7 +60,10 @@ enum CodexCLI {
                 let diagnostic = (try? String(contentsOf: diagnosticsURL, encoding: .utf8))?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if diagnostic.isEmpty { return nil }
-                return "AI-анализ не получен: Codex CLI: \(diagnostic.prefix(1_200))"
+                // Headers and the beginning of a long user prompt are not
+                // useful for diagnostics. The actionable CLI reason is at
+                // the end (quota, input-size or transport failure).
+                return "AI-анализ не получен: Codex CLI: \(diagnostic.suffix(1_800))"
             }
             return try? String(contentsOf: resultURL, encoding: .utf8)
                 .trimmingCharacters(in: .whitespacesAndNewlines)

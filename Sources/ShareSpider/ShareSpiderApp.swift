@@ -2,6 +2,14 @@ import SwiftUI
 import Foundation
 import Darwin
 
+#if SEMANTIC_TRIPLES_TEST_RUNNER
+@main
+struct SemanticTriplesTestRunner {
+    static func main() async {
+        await SEOTextSemanticTriplesIntegrationTest.runFreshOriginalCards()
+    }
+}
+#else
 @main
 struct ShareSpiderApp: App {
     @StateObject private var licence = LicenseManager()
@@ -12,17 +20,19 @@ struct ShareSpiderApp: App {
         let isSemanticTriplesTest = CommandLine.arguments.contains("--semantic-triples-test")
             || CommandLine.arguments.contains("--semantic-triples-ai-retry")
             || CommandLine.arguments.contains("--semantic-triples-restore-fallback")
+            || CommandLine.arguments.contains("--semantic-triples-clean-graph-test")
         if isSemanticTriplesTest {
-            // A raw SwiftPM executable has no restored scene state, so a
-            // scene-attached `.task` can be skipped before its first window is
-            // activated. Schedule the runner directly on the application run
-            // loop instead. This keeps the test fully non-interactive.
-            DispatchQueue.main.async {
+            // Do not attach the runner to a SwiftUI scene: a raw executable
+            // may have no activated window, in which case scene tasks never
+            // begin. A detached task enters the MainActor only for store I/O.
+            DispatchQueue.global(qos: .utility).async {
                 Task { @MainActor in
                     await SEOTextSemanticTriplesIntegrationTest.run(
                         reuseGoogleArtifacts: CommandLine.arguments.contains("--semantic-triples-ai-retry")
-                            || CommandLine.arguments.contains("--semantic-triples-restore-fallback"),
-                        rawOnly: CommandLine.arguments.contains("--semantic-triples-restore-fallback")
+                            || CommandLine.arguments.contains("--semantic-triples-restore-fallback")
+                            || CommandLine.arguments.contains("--semantic-triples-clean-graph-test"),
+                        rawOnly: CommandLine.arguments.contains("--semantic-triples-restore-fallback"),
+                        optimizationOnly: CommandLine.arguments.contains("--semantic-triples-clean-graph-test")
                     )
                     exit(EXIT_SUCCESS)
                 }
@@ -49,3 +59,4 @@ struct ShareSpiderApp: App {
         .windowStyle(.automatic)
     }
 }
+#endif

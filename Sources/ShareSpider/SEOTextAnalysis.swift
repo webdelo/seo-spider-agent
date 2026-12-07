@@ -1522,6 +1522,62 @@ enum SEOTextSemanticTriplesAI {
         var triples: [Item]
     }
 
+    /// Rules deliberately err on the conservative side: excluded rows remain
+    /// available in the raw diagnostic graph, but cannot distort consensus or
+    /// consume AI-normalisation capacity in the default knowledge graph.
+    private static func cleanedCandidate(
+        _ triple: GoogleNLPTripleArtifact,
+        document: SEOTextAnalysisDocument,
+        personNames: [String]
+    ) -> Extracted? {
+        let sentence = triple.sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+        var subject = triple.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        var predicate = triple.predicate.trimmingCharacters(in: .whitespacesAndNewlines)
+        var object = triple.object.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !subject.isEmpty, !predicate.isEmpty, !object.isEmpty else { return nil }
+
+        let lowered = "\(subject) \(predicate) \(object) \(sentence)".lowercased()
+        let reviewOrPraise = [
+            "recommend", "amazing", "best", "thank you", "patient story", "testimonial", "review", "great job",
+            "отзыв", "рекоменд", "лучший", "прекрасн", "отличн", "спасибо", "великолепн"
+        ]
+        let callToAction = ["book", "call", "schedule", "contact", "get started", "запиш", "оставьте заявку", "позвоните", "свяжитесь"]
+        let unsupportedPromo = ["leading", "award-winning", "number one", "#1", "unique", "leading provider", "самый", "№1", "уникальн", "ведущ"]
+        let navigation = ["home", "menu", "office hours", "privacy policy", "cookie", "all rights reserved", "главная", "меню", "часы работы", "политика конфиденциальности"]
+        guard !reviewOrPraise.contains(where: lowered.contains),
+              !callToAction.contains(where: lowered.contains),
+              !unsupportedPromo.contains(where: lowered.contains),
+              !navigation.contains(where: lowered.contains) else { return nil }
+
+        // A PERSON can be useful only as a role-independent factual actor.
+        // Replace it before AI sees the triple so names cannot create false
+        // cross-site intersections or leak into a content recommendation.
+        for name in personNames.sorted(by: { $0.count > $1.count }) where name.count >= 3 {
+            let escaped = NSRegularExpression.escapedPattern(for: name)
+            guard let regex = try? NSRegularExpression(pattern: "(?i)\\b\(escaped)\\b") else { continue }
+            func replacing(_ value: String) -> String {
+                let range = NSRange(value.startIndex..., in: value)
+                return regex.stringByReplacingMatches(in: value, range: range, withTemplate: "[Person]")
+            }
+            subject = replacing(subject); object = replacing(object)
+        }
+        // Pronoun-only relations carry no reusable knowledge after a personal
+        // name has been abstracted (e.g. “she says…”).
+        let meaninglessSubjects = ["i", "we", "you", "he", "she", "they", "it", "это", "я", "мы", "вы", "он", "она", "они"]
+        guard !meaninglessSubjects.contains(subject.lowercased()) else { return nil }
+        predicate = predicate.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Extracted(
+            sourceID: triple.id.uuidString,
+            documentID: document.id.uuidString,
+            url: document.url,
+            myWebsite: document.isOwnPage,
+            subject: subject,
+            predicate: predicate,
+            object: object,
+            sentence: String(sentence.prefix(600))
+        )
+    }
+
     static func analyze(
         _ analysis: SEOTextAnalysis,
         progress: @escaping @MainActor (_ processed: Int, _ total: Int, _ domain: String) -> Void
@@ -1629,7 +1685,16 @@ enum SEOTextSemanticTriplesAI {
             let object = item.object.trimmingCharacters(in: .whitespacesAndNewlines)
             let sources = Array(Set(item.sourceIDs)).compactMap { rawByID[$0] }
             guard !subject.isEmpty, !predicate.isEmpty, !object.isEmpty, !sources.isEmpty else { return nil }
-            let competitorIDs = Set(sources.filter { !$0.myWebsite }.compactMap { UUID(uuidString: $0.documentID) })
+            // A site may contribute several URLs.  Consensus means different
+            // competitors, not multiple pages from one host, therefore retain
+            // one representative document ID per canonical host.
+            var competitorIDsByHost: [String: UUID] = [:]
+            for source in sources where !source.myWebsite {
+                guard let documentID = UUID(uuidString: source.documentID) else { continue }
+                let host = URL(string: source.url)?.host?.lowercased() ?? source.url.lowercased()
+                if competitorIDsByHost[host] == nil { competitorIDsByHost[host] = documentID }
+            }
+            let competitorIDs = Set(competitorIDsByHost.values)
             let hasOwn = sources.contains { $0.myWebsite }
             let requestedStatus = item.myWebsiteStatus ?? (analysis.ownDocument == nil ? "Not checked" : (hasOwn ? "Present" : "Absent"))
             let validStatus = ["Present", "Absent", "Partial", "Contradicts", "Not checked"].contains(requestedStatus) ? requestedStatus : (analysis.ownDocument == nil ? "Not checked" : (hasOwn ? "Present" : "Absent"))
@@ -1672,22 +1737,10 @@ enum SEOTextSemanticTriplesAI {
         var rawByDocument: [UUID: [Extracted]] = [:]
         for artifact in artifacts {
             guard let document = documents[artifact.documentID] else { continue }
-            let values = artifact.triples.compactMap { triple -> Extracted? in
-                let subject = triple.subject.trimmingCharacters(in: .whitespacesAndNewlines)
-                let predicate = triple.predicate.trimmingCharacters(in: .whitespacesAndNewlines)
-                let object = triple.object.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !subject.isEmpty, !predicate.isEmpty, !object.isEmpty else { return nil }
-                return Extracted(
-                    sourceID: triple.id.uuidString,
-                    documentID: document.id.uuidString,
-                    url: document.url,
-                    myWebsite: document.isOwnPage,
-                    subject: subject,
-                    predicate: predicate,
-                    object: object,
-                    sentence: String(triple.sentence.prefix(600))
-                )
-            }
+            let personNames = artifact.entities
+                .filter { $0.type.uppercased() == "PERSON" }
+                .map(\.name)
+            let values = artifact.triples.compactMap { cleanedCandidate($0, document: document, personNames: personNames) }
             // Google candidates were locally de-duplicated beforehand.  The
             // cap protects the prompt while retaining the requested 60–100
             // useful candidates per document.
@@ -1718,7 +1771,7 @@ enum SEOTextSemanticTriplesAI {
         guard !raw.isEmpty else { return ([], "Google NLP не вернул кандидатов для нормализации.") }
 
         let normalizerSystem = """
-        Ты нормализуешь семантические триплеты, извлечённые из страниц конкурентов. Верни СТРОГО валидный JSON без markdown: {"triples":[{"subject":"...","predicate":"...","object":"...","sourceIDs":["..."],"myWebsiteStatus":"Present|Absent|Partial|Contradicts|Not checked","recommendation":"...","priority":"P0|P1|P2|P3"}]}. Объединяй утверждения только при одинаковом фактическом смысле: учитывай синонимы, формы слов и перефразировки отношений. НЕ объединяй разные отрицания, числа, диапазоны, условия, ограничения, причинность или факты. Не создавай новых sourceIDs: каждый sourceID должен быть из входа, и все подтверждающие sourceIDs нужно сохранить. myWebsiteStatus отражает смысловое наличие связи на странице My Website. recommendation кратко объясняет, как раскрыть отсутствующую связь без выдумывания фактов. priority: P0 — критично для основного интента, P1 — важно, P2 — полезно, P3 — второстепенно. ВАЖНО ДЛЯ СКОРОСТИ: возвращай только (1) группы с sourceIDs минимум из двух разных страниц или (2) одиночные связи с приоритетом P0 либо P1. Обычные одиночные P2/P3 не возвращай: они сохранятся локально как исходные кандидаты.
+        Ты нормализуешь семантические триплеты, предварительно очищенные от отзывов, CTA, навигации и рекламных оценок. Верни СТРОГО валидный JSON без markdown: {"triples":[{"subject":"...","predicate":"...","object":"...","sourceIDs":["..."],"myWebsiteStatus":"Present|Absent|Partial|Contradicts|Not checked","recommendation":"...","priority":"P0|P1|P2|P3"}]}. Объединяй утверждения только при одинаковом фактическом смысле: учитывай синонимы, формы слов и перефразировки отношений. НЕ объединяй разные отрицания, числа, диапазоны, условия, ограничения, причинность или факты. [Person] — допустимый абстрактный участник только в проверяемой фактической связи; не возвращай похвалу, отзывы, записи на приём, брендовые заявления или оценочные суждения. Не создавай новых sourceIDs: каждый sourceID должен быть из входа, и все подтверждающие sourceIDs нужно сохранить. myWebsiteStatus отражает смысловое наличие связи на странице My Website. recommendation кратко объясняет, как раскрыть отсутствующую связь без выдумывания фактов. priority: P0 — критично для основного интента, P1 — важно, P2 — полезно, P3 — второстепенно. ВАЖНО ДЛЯ СКОРОСТИ: возвращай только (1) группы с sourceIDs минимум из двух разных страниц или (2) одиночные связи с приоритетом P0 либо P1. Обычные одиночные P2/P3 не возвращай: они сохранятся локально как исходные кандидаты.
         """
         // Responses now contain only merges and P0/P1 rows, so 80 inputs fit
         // comfortably while avoiding dozens of tiny local CLI launches.
@@ -1834,6 +1887,35 @@ enum SEOTextSemanticTriplesAI {
                     competitorDocumentIDs: document.isOwnPage ? [] : [document.id],
                     ownStatus: analysis.ownDocument == nil ? "Not checked" : (document.isOwnPage ? "Present" : "Absent"),
                     sources: [SEOTextSemanticTripleSource(documentID: document.id, url: document.url, sentence: triple.sentence)],
+                    recommendation: "",
+                    priority: "P2"
+                )
+            }
+        }
+    }
+
+    /// Local fallback for the default knowledge graph. Unlike
+    /// `rawFallbackTriples`, this preserves the pre-normalization hygiene
+    /// rules when the optional AI pass is unavailable or out of quota.
+    static func filteredFallbackTriples(
+        analysis: SEOTextAnalysis,
+        artifacts: [GoogleNLPDocumentArtifact]
+    ) -> [SEOTextSemanticTriple] {
+        let documents = Dictionary(uniqueKeysWithValues: analysis.documents.map { ($0.id, $0) })
+        return artifacts.flatMap { artifact -> [SEOTextSemanticTriple] in
+            guard let document = documents[artifact.documentID] else { return [] }
+            let personNames = artifact.entities
+                .filter { $0.type.uppercased() == "PERSON" }
+                .map(\.name)
+            return artifact.triples.compactMap { triple in
+                guard let candidate = cleanedCandidate(triple, document: document, personNames: personNames) else { return nil }
+                return SEOTextSemanticTriple(
+                    subject: candidate.subject,
+                    predicate: candidate.predicate,
+                    object: candidate.object,
+                    competitorDocumentIDs: candidate.myWebsite ? [] : [document.id],
+                    ownStatus: analysis.ownDocument == nil ? "Not checked" : (candidate.myWebsite ? "Present" : "Absent"),
+                    sources: [SEOTextSemanticTripleSource(documentID: document.id, url: document.url, sentence: candidate.sentence)],
                     recommendation: "",
                     priority: "P2"
                 )
@@ -1966,7 +2048,7 @@ enum SEOTextSemanticTriplesIntegrationTest {
         FileHandle.standardError.write(Data((message + "\n").utf8))
     }
 
-    static func run(reuseGoogleArtifacts: Bool = false, rawOnly: Bool = false) async {
+    static func run(reuseGoogleArtifacts: Bool = false, rawOnly: Bool = false, optimizationOnly: Bool = false) async {
         let store = SEOTextAnalysisStore.shared
         let optimizationNames = ["Cosmetic dentistry ADW", "Виниры - Legstom"]
         let knowledgeGraphSources = ["Full mouth reconstruction ADW", "All on 4 ADW"]
@@ -1980,6 +2062,7 @@ enum SEOTextSemanticTriplesIntegrationTest {
             await run(analysis, store: store, mode: "optimization", reuseGoogleArtifacts: reuseGoogleArtifacts, rawOnly: rawOnly)
         }
 
+        guard !optimizationOnly else { return }
         for sourceName in knowledgeGraphSources {
             guard let source = store.analyses.first(where: { $0.name.caseInsensitiveCompare(sourceName) == .orderedSame }) else {
                 log("Knowledge graph test: source card not found: \(sourceName)")
@@ -2003,6 +2086,19 @@ enum SEOTextSemanticTriplesIntegrationTest {
                 store.add(analysis)
             }
             await run(analysis, store: store, mode: "knowledge graph", reuseGoogleArtifacts: reuseGoogleArtifacts, rawOnly: rawOnly)
+        }
+    }
+
+    /// Two independent regression cards.  These remain the original
+    /// optimization analyses rather than the derived no-own-URL graph cards.
+    static func runFreshOriginalCards() async {
+        let store = SEOTextAnalysisStore.shared
+        for name in ["Full mouth reconstruction ADW", "All on 4 ADW"] {
+            guard let analysis = store.analyses.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
+                log("Fresh semantic test: card not found: \(name)")
+                continue
+            }
+            await run(analysis, store: store, mode: "fresh optimization", reuseGoogleArtifacts: false, rawOnly: false)
         }
     }
 
@@ -2037,22 +2133,26 @@ enum SEOTextSemanticTriplesIntegrationTest {
             return
         }
 
-        let threshold = min(max(2, analysis.minimumIntersections), max(1, analysis.includedCompetitorDocuments.count))
+        let competitorHostCount = max(1, Set(analysis.includedCompetitorDocuments.map {
+            URL(string: $0.url)?.host?.lowercased() ?? $0.url.lowercased()
+        }).count)
+        let threshold = min(max(2, analysis.minimumIntersections), competitorHostCount)
         let exactIntersections = result.triples.filter { $0.competitorDocumentIDs.count >= threshold }.count
         let normalized = await SEOTextSemanticTriplesAI.normalizeGoogleArtifacts(analysis: analysis, artifacts: result.artifacts) { processed, total, stage in
             log("Semantic normalization \(analysis.name): \(processed)/\(total) · \(stage)")
         }
         let triples = normalized.triples.isEmpty
-            ? SEOTextSemanticTriplesAI.rawFallbackTriples(analysis: analysis, artifacts: result.artifacts)
+            ? SEOTextSemanticTriplesAI.filteredFallbackTriples(analysis: analysis, artifacts: result.artifacts)
             : normalized.triples
         let normalizedIntersections = triples.filter { $0.competitorDocumentIDs.count >= threshold }.count
         let recommendations = SEOTextTripleRecommendationAI.fromNormalized(triples, analysis: analysis)
+        let allVariants = SEOTextSemanticTriplesAI.rawFallbackTriples(analysis: analysis, artifacts: result.artifacts)
 
         store.setGoogleNLPArtifacts(result.artifacts, for: analysis.id)
         store.setEntities(result.entities, for: analysis.id)
         store.setSemanticTriples(triples, for: analysis.id)
         store.setAITripleRecommendations(recommendations, for: analysis.id)
-        log("Semantic test completed [\(mode)]: \(analysis.name) · exact intersections \(exactIntersections), normalized intersections \(normalizedIntersections), AI picks \(recommendations.count)\(normalized.error.isEmpty ? "" : " · normalization: \(normalized.error)")")
+        log("Semantic test completed [\(mode)]: \(analysis.name) · all variants \(allVariants.count), clean graph \(triples.count), filtered \(max(0, allVariants.count - triples.count)), exact intersections \(exactIntersections), normalized intersections \(normalizedIntersections) of \(competitorHostCount) unique hosts, AI picks \(recommendations.count)\(normalized.error.isEmpty ? "" : " · normalization: \(normalized.error)")")
     }
 }
 
@@ -2431,6 +2531,7 @@ struct SEOTextAnalysisView: View {
     @State private var headingsAIInProgress = false
     @State private var entitiesAIInProgress = false
     @State private var showOnlyUnusedTriples = true
+    @State private var showAllTripleVariants = false
     @State private var entitiesError = ""
     @State private var entitiesStage = 0
     @State private var entitiesActiveDomain = ""
@@ -2961,15 +3062,29 @@ struct SEOTextAnalysisView: View {
         SEOTextStatistics.analysisTokens(for: document, scope: scope, language: "Auto")
     }
     private func entitiesPane(_ analysis: SEOTextAnalysis) -> some View {
-        let entityThreshold = min(max(1, analysis.entityMinimumIntersections ?? 2), max(1, analysis.includedCompetitorDocuments.count))
+        let competitorHosts = Set(analysis.includedCompetitorDocuments.map {
+            URL(string: $0.url)?.host?.lowercased() ?? $0.url.lowercased()
+        })
+        let competitorCount = max(1, competitorHosts.count)
+        let entityThreshold = min(max(1, analysis.entityMinimumIntersections ?? 2), competitorCount)
         let values = (store.entities[analysis.id] ?? []).filter { $0.competitorDocumentIDs.count >= entityThreshold }
         let triples = store.semanticTriples[analysis.id] ?? []
         let googleArtifacts = store.googleNLPArtifacts[analysis.id] ?? []
-        let tripleUsageRows = GoogleCloudNaturalLanguage.tripleUsageRows(artifacts: googleArtifacts, documents: analysis.documents)
-        let competitorCount = max(1, analysis.includedCompetitorDocuments.count)
         let threshold = min(max(2, analysis.minimumIntersections), competitorCount)
         let visibleTriples = triples.filter { $0.competitorDocumentIDs.count >= threshold }
         let hasOwnText = analysis.ownDocument != nil
+        // Building the unfiltered audit list allocates a row for every raw
+        // Google relation.  Keep the default “clean graph” view responsive:
+        // construct this diagnostic data only after the user explicitly asks
+        // to inspect all variants.
+        let allTripleVariants = showAllTripleVariants
+            ? SEOTextSemanticTriplesAI.rawFallbackTriples(analysis: analysis, artifacts: googleArtifacts)
+            : []
+        // A knowledge graph for a new article has no own text to compare.
+        // Avoid producing the additional usage matrix in that mode as well.
+        let tripleUsageRows = hasOwnText
+            ? GoogleCloudNaturalLanguage.tripleUsageRows(artifacts: googleArtifacts, documents: analysis.documents)
+            : []
         let displayedTripleUsageRows = hasOwnText && showOnlyUnusedTriples ? tripleUsageRows.filter { !$0.usedOnOwnWebsite } : tripleUsageRows
         let ownTripleKeys = GoogleCloudNaturalLanguage.ownTripleKeys(artifacts: googleArtifacts, documents: analysis.documents)
         let aiRecommendedTriples = store.aiTripleRecommendations[analysis.id] ?? []
@@ -3074,7 +3189,10 @@ struct SEOTextAnalysisView: View {
                         }.width(min: 220, ideal: 340)
                         TableColumn("Собранные триплеты") { Text($0.triples.map { "\($0.subject) → \($0.predicate) → \($0.object)" }.joined(separator: "\n")).lineLimit(5) }.width(min: 250, ideal: 390)
                         TableColumn("Пересечения") { artifact in
-                            Text(triples.filter { $0.competitorDocumentIDs.contains(artifact.documentID) && $0.competitorDocumentIDs.count >= 2 }.map { "\($0.subject) → \($0.predicate) → \($0.object)" }.joined(separator: "\n")).lineLimit(5)
+                            Text(triples.filter { triple in
+                                triple.sources.contains { $0.documentID == artifact.documentID }
+                                    && triple.competitorDocumentIDs.count >= 2
+                            }.map { "\($0.subject) → \($0.predicate) → \($0.object)" }.joined(separator: "\n")).lineLimit(5)
                         }.width(min: 240, ideal: 370)
                     }.frame(minHeight: min(CGFloat(googleArtifacts.count) * 72 + 35, 350))
                 }
@@ -3123,9 +3241,14 @@ struct SEOTextAnalysisView: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(triplesAIInProgress || analysis.successfulDocuments.isEmpty)
                 }
-                Text("Порог: минимум \(threshold) из \(competitorCount) конкурентов (задаётся полем «Минимум пересечений»).")
+                Toggle("Показать все варианты", isOn: $showAllTripleVariants)
+                    .toggleStyle(.checkbox)
+                    .help("Показывает исходные триплеты Google NLP без предфильтра отзывов, CTA, навигации и оценочных фраз. Используйте для проверки качества очистки.")
+                Text(showAllTripleVariants
+                     ? "Режим проверки: показаны все \(allTripleVariants.count) исходных вариантов до локальной очистки и AI-нормализации."
+                     : "Чистый граф знаний: отзывы, CTA, навигация, неподтверждённая реклама и оценочные суждения исключены до AI-нормализации. Порог: минимум \(threshold) из \(competitorCount) уникальных конкурентов.")
                     .font(.caption).foregroundStyle(.secondary)
-                if hasOwnText {
+                if hasOwnText && !showAllTripleVariants {
                     HStack(spacing: 16) {
                         Text("Консенсус: есть \(presentConsensusCount) из \(visibleTriples.count)")
                         Text("AI-рекомендации: есть \(presentAIRecommendationCount) из \(aiRecommendedTriples.count)")
@@ -3135,7 +3258,34 @@ struct SEOTextAnalysisView: View {
                 if triplesAIInProgress || triplesStage == 4 {
                     aiPipeline(stage: triplesStage, error: triplesError, activeDomain: triplesActiveDomain, processedDomains: triplesProcessedDomains, totalDomains: triplesTotalDomains)
                 }
-                if triples.isEmpty {
+                if showAllTripleVariants {
+                    if allTripleVariants.isEmpty {
+                        ContentUnavailableView("Все варианты триплетов", systemImage: "point.3.connected.trianglepath.dotted", description: Text("Запустите Google NLP: Triples, чтобы увидеть исходные варианты до фильтрации."))
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                    } else {
+                        Table(allTripleVariants.sorted { lhs, rhs in
+                            let left = lhs.sources.first?.url ?? ""
+                            let right = rhs.sources.first?.url ?? ""
+                            return left == right
+                                ? "\(lhs.subject) \(lhs.predicate) \(lhs.object)" < "\(rhs.subject) \(rhs.predicate) \(rhs.object)"
+                                : left < right
+                        }) {
+                            TableColumn("Источник") { triple in
+                                Text(triple.sources.first?.url ?? "—").lineLimit(2).help(triple.sources.first?.url ?? "")
+                            }.width(min: 220, ideal: 340)
+                            TableColumn("Триплет") { triple in
+                                Text("\(triple.subject) → \(triple.predicate) → \(triple.object)").lineLimit(3)
+                            }.width(min: 340, ideal: 560)
+                            TableColumn("Исходная фраза") { triple in
+                                Text(triple.sources.first?.sentence ?? "—").lineLimit(3)
+                            }.width(min: 280, ideal: 460)
+                            TableColumn("Наш текст") { triple in
+                                Text(localizedTripleStatus(triple.ownStatus)).foregroundStyle(statusColor(triple.ownStatus))
+                            }.width(132)
+                        }
+                        .frame(minHeight: min(CGFloat(allTripleVariants.count) * 54 + 36, 520))
+                    }
+                } else if triples.isEmpty {
                     ContentUnavailableView("Semantic Triples", systemImage: "point.3.connected.trianglepath.dotted", description: Text("Запустите анализ, чтобы увидеть нормализованные смысловые связи, их источники и проверку своего текста."))
                         .frame(maxWidth: .infinity, alignment: .topLeading)
                 } else if missingConsensusTriples.isEmpty {
@@ -3159,17 +3309,17 @@ struct SEOTextAnalysisView: View {
                     }
                     .frame(minHeight: min(CGFloat(rankedConsensusTriples.count) * 54 + 36, 430))
                 }
-                Divider()
-                HStack {
+                if !showAllTripleVariants { Divider() }
+                if !showAllTripleVariants { HStack {
                     Text("Рекомендовано AI").font(.headline)
                     if aiTripleRecommendationsInProgress { ProgressView().controlSize(.small); Text(aiTripleRecommendationSource).font(.caption).foregroundStyle(.secondary) }
                     Spacer()
                     Text("\(missingAITriples.count)").font(.caption).foregroundStyle(.secondary)
-                }
-                if !aiTripleRecommendationsError.isEmpty { Text(aiTripleRecommendationsError).font(.caption).foregroundStyle(.orange) }
-                if missingAITriples.isEmpty && !aiTripleRecommendationsInProgress {
+                } }
+                if !showAllTripleVariants && !aiTripleRecommendationsError.isEmpty { Text(aiTripleRecommendationsError).font(.caption).foregroundStyle(.orange) }
+                if !showAllTripleVariants && missingAITriples.isEmpty && !aiTripleRecommendationsInProgress {
                     Text(hasOwnText ? "AI не нашёл дополнительных отсутствующих связей или рекомендация ещё не запускалась." : "AI-рекомендации ещё не сформированы.").font(.caption).foregroundStyle(.secondary)
-                } else if !missingAITriples.isEmpty {
+                } else if !showAllTripleVariants && !missingAITriples.isEmpty {
                     Table(rankedAITriples) {
                         TableColumn("Источник") { Text($0.sourceURL).lineLimit(2).help($0.sourceURL) }.width(min: 200, ideal: 300)
                         TableColumn("Триплет") { Text("\($0.subject) → \($0.predicate) → \($0.object)").lineLimit(3) }.width(min: 270, ideal: 420)
@@ -3477,7 +3627,7 @@ struct SEOTextAnalysisView: View {
                     normalizedTriples = normalized.triples
                 } else {
                     normalizationError = normalized.error
-                    normalizedTriples = SEOTextSemanticTriplesAI.rawFallbackTriples(analysis: analysis, artifacts: result.artifacts)
+                    normalizedTriples = SEOTextSemanticTriplesAI.filteredFallbackTriples(analysis: analysis, artifacts: result.artifacts)
                 }
                 aiRecommendations = SEOTextTripleRecommendationAI.fromNormalized(normalizedTriples, analysis: analysis)
             }

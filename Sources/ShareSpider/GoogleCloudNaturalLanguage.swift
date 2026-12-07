@@ -188,7 +188,15 @@ enum GoogleCloudNaturalLanguage {
             let key = canonical(item.subject) + "|" + canonical(item.predicate) + "|" + canonical(item.object)
             var current = result[key] ?? SEOTextSemanticTriple(subject: item.subject, predicate: item.predicate, object: item.object, ownStatus: hasOwn ? "Absent" : "Not checked", recommendation: "Раскройте эту связь в тексте, если она фактически верна для страницы.")
             current.sources.append(SEOTextSemanticTripleSource(documentID: artifact.documentID, url: artifact.url, sentence: item.sentence))
-            if own.contains(artifact.documentID) { current.ownStatus = "Present" } else { current.competitorDocumentIDs = Array(Set(current.competitorDocumentIDs + [artifact.documentID])) }
+            if own.contains(artifact.documentID) {
+                current.ownStatus = "Present"
+            } else {
+                let host = URL(string: artifact.url)?.host?.lowercased() ?? artifact.url.lowercased()
+                let existingHosts = Set(current.sources.dropLast().compactMap { URL(string: $0.url)?.host?.lowercased() ?? $0.url.lowercased() })
+                if !existingHosts.contains(host) {
+                    current.competitorDocumentIDs.append(artifact.documentID)
+                }
+            }
             result[key] = current
         }}
         return result.values.filter { $0.competitorDocumentIDs.count >= 2 }.sorted { $0.competitorDocumentIDs.count > $1.competitorDocumentIDs.count }

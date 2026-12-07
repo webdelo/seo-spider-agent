@@ -2354,17 +2354,17 @@ enum SEOTextContentBriefBuilder {
 
         output += "\n## Рекомендации для Title\n"
         output += focus
-        output += ngramSection("Unigrams", rows: titleUnigrams, analysis: analysis, scope: .titles, limit: 14)
         output += ngramSection("Bigrams", rows: titleBigrams, analysis: analysis, scope: .titles, limit: 12)
         output += ngramSection("Trigrams", rows: titleTrigrams, analysis: analysis, scope: .titles, limit: 10)
+        output += ngramSection("Unigrams", rows: titleUnigrams, analysis: analysis, scope: .titles, limit: 14)
         output += recommendationsSection(rows: titleUnigrams + titleBigrams + titleTrigrams, analysis: analysis, scope: .titles)
 
         output += "\n## Рекомендации для подзаголовков\n"
         output += focus
         output += headingCountSection(analysis)
-        output += ngramSection("Unigrams", rows: headingUnigrams, analysis: analysis, scope: .headings, limit: 18)
         output += ngramSection("Bigrams", rows: headingBigrams, analysis: analysis, scope: .headings, limit: 16)
         output += ngramSection("Trigrams", rows: headingTrigrams, analysis: analysis, scope: .headings, limit: 14)
+        output += ngramSection("Unigrams", rows: headingUnigrams, analysis: analysis, scope: .headings, limit: 18)
         output += recommendationsSection(rows: headingUnigrams + headingBigrams + headingTrigrams, analysis: analysis, scope: .headings)
         output += "\n### Structure recommendations\n"
         output += headingsReport?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? headingsReport! : "Запустите Analyze Headings with AI, чтобы добавить качественные рекомендации по H1–H4.\n"
@@ -2384,15 +2384,12 @@ enum SEOTextContentBriefBuilder {
             }
             .prefix(limit)
         let ownWordCount = SEOTextStatistics.recommendationTargetWords(for: analysis, scope: scope)
-        let displayPhrases = ownWordCount > 0
-            ? phrases.filter { row in
-                let cappedTarget = min(row.recommendedCount, Int((Double(ownWordCount) * 0.03).rounded(.down)))
-                return abs(cappedTarget - row.myCount) > 1
-            }
-            : phrases
-        guard !displayPhrases.isEmpty else { return "" }
-        let keys = displayPhrases.filter(\.isTracked)
-        let other = displayPhrases.filter { !$0.isTracked }
+        // A brief is an audit table, not merely a list of suggested edits.
+        // Keep every qualifying n-gram visible even when its delta is zero or
+        // one, so unigrams, bigrams and trigrams can be reviewed separately.
+        guard !phrases.isEmpty else { return "\n\(name)\nНет фраз, достигших порога пересечения.\n" }
+        let keys = phrases.filter(\.isTracked)
+        let other = phrases.filter { !$0.isTracked }
         func line(_ row: SEOTextNGramRow) -> String {
             let density = row.medianDensity.formatted(.number.precision(.fractionLength(2)))
             guard analysis.ownDocument != nil, ownWordCount > 0 else {
@@ -2404,8 +2401,8 @@ enum SEOTextContentBriefBuilder {
             let ownDensity = Double(row.myCount) / Double(ownWordCount) * 100
             let capNote = row.recommendedCount > cap ? " Медиана выше безопасного лимита 3%; ориентир ограничен \(cap) вхождениями." : ""
             let critical = ownDensity > 3 ? " ВНИМАНИЕ: текущая плотность \(ownDensity.formatted(.number.precision(.fractionLength(2))))% выше 3%." : ""
-            let deltaNote = abs(safeDelta) > 1 ? " (\(safeDelta >= 0 ? "+" : "")\(safeDelta))" : ""
-            return "• \(row.phrase): сейчас \(row.myCount)\(deltaNote), медианная плотность \(density)%\(capNote)\(critical)"
+            let action = safeDelta > 0 ? "добавить \(safeDelta)" : (safeDelta < 0 ? "убрать \(-safeDelta)" : "соответствует ориентиру")
+            return "• \(row.phrase): сейчас \(row.myCount), ориентир \(safeTarget), \(action); медианная плотность \(density)%\(capNote)\(critical)"
         }
         var output = "\n\(name)\n"
         if !keys.isEmpty { output += "Ключи\n" + keys.map(line).joined(separator: "\n") + "\n" }

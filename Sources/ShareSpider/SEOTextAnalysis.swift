@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import SwiftSoup
+import AppKit
 
 // MARK: - Persistent text-analysis data
 
@@ -912,7 +913,7 @@ enum SEOTextLemmatizer {
     }
 }
 
-enum SEOTextAnalysisScope: String, CaseIterable, Identifiable { case text = "Text", headings = "Headings", titles = "Titles", entities = "AI Entities", aiOpinion = "Ai мнение"; var id: String { rawValue } }
+enum SEOTextAnalysisScope: String, CaseIterable, Identifiable { case text = "Text", headings = "Headings", titles = "Titles", entities = "AI Entities", aiOpinion = "Ai мнение", brief = "Content Brief"; var id: String { rawValue } }
 enum SEOTextNGramMode: Int, CaseIterable, Identifiable { case uni = 1, bi = 2, tri = 3; var id: Int { rawValue }; var title: String { [1: "Unigrams", 2: "Bigrams", 3: "Trigrams"][rawValue]! } }
 enum SEOTextAnalysisSubtab: String, CaseIterable, Identifiable {
     case uni = "Unigrams", bi = "Bigrams", tri = "Trigrams", result = "Result"
@@ -989,7 +990,7 @@ enum SEOTextStatistics {
         case .text: return textBody(for: document)
         case .headings: return document.headings.map(\.text).joined(separator: " ")
         case .titles: return document.title
-        case .entities, .aiOpinion: return ""
+        case .entities, .aiOpinion, .brief: return ""
         }
     }
 
@@ -1043,7 +1044,7 @@ enum SEOTextStatistics {
             : textBody(for: document)
         case .headings: sourceKey = document.headings.map(\.text).joined(separator: "\n")
         case .titles: sourceKey = document.title
-        case .entities, .aiOpinion: sourceKey = ""
+        case .entities, .aiOpinion, .brief: sourceKey = ""
         }
         // Do not derive the cache key from String.hashValue here.  `hashValue`
         // walks the entire (often very large) page text every time SwiftUI
@@ -2306,9 +2307,9 @@ enum SEOTextContentBriefBuilder {
         }
         let scenario = analysis.ownDocument == nil ? "Создание нового текста" : "Оптимизация существующей страницы"
         let focus = focusContext(analysis: analysis, trackedKeywords: trackedKeywords)
-        var output = "CONTENT BRIEF\n\nСценарий\n\(scenario)\n\nТема\nОсновной запрос: \(analysis.mainQuery.isEmpty ? "не указан" : analysis.mainQuery)\nДополнительные запросы: \(analysis.additionalQueries.isEmpty ? "не указаны" : analysis.additionalQueries)\nРегион: \(analysis.region.isEmpty ? "не указан" : analysis.region)\nРекомендуемый объём текста: около \(targetWords) слов\nБаза расчёта Text: \(recommendationBasis)\n"
+        var output = "# CONTENT BRIEF\n\n## Вводные данные\n**Сценарий**\n\(scenario)\n\n**Тема**\nОсновной запрос: \(analysis.mainQuery.isEmpty ? "не указан" : analysis.mainQuery)\nДополнительные запросы: \(analysis.additionalQueries.isEmpty ? "не указаны" : analysis.additionalQueries)\nРегион: \(analysis.region.isEmpty ? "не указан" : analysis.region)\nРекомендуемый объём текста: около \(targetWords) слов\nБаза расчёта Text: \(recommendationBasis)\n"
 
-        output += "\nТекст\n"
+        output += "\n## Рекомендации для текста\n"
         output += focus
         output += ngramSection("Bigrams", rows: textBigrams, analysis: analysis, scope: .text, limit: 18)
         output += ngramSection("Trigrams", rows: textTrigrams, analysis: analysis, scope: .text, limit: 18)
@@ -2351,14 +2352,14 @@ enum SEOTextContentBriefBuilder {
         // independent—adding a bigram never changes a unigram's delta.
         output += recommendationsSection(rows: textBigrams + textTrigrams + textUnigrams, analysis: analysis, scope: .text)
 
-        output += "\nTitle\n"
+        output += "\n## Рекомендации для Title\n"
         output += focus
         output += ngramSection("Unigrams", rows: titleUnigrams, analysis: analysis, scope: .titles, limit: 14)
         output += ngramSection("Bigrams", rows: titleBigrams, analysis: analysis, scope: .titles, limit: 12)
         output += ngramSection("Trigrams", rows: titleTrigrams, analysis: analysis, scope: .titles, limit: 10)
         output += recommendationsSection(rows: titleUnigrams + titleBigrams + titleTrigrams, analysis: analysis, scope: .titles)
 
-        output += "\nПодзаголовки\n"
+        output += "\n## Рекомендации для подзаголовков\n"
         output += focus
         output += headingCountSection(analysis)
         output += ngramSection("Unigrams", rows: headingUnigrams, analysis: analysis, scope: .headings, limit: 18)
@@ -2547,7 +2548,6 @@ struct SEOTextAnalysisView: View {
     @State private var triplesProcessedDomains = 0
     @State private var triplesTotalDomains = 0
     @State private var showTrackedKeywords = false
-    @State private var showBrief = false
     @State private var showDocuments = false
     @State private var aiOpinionInProgress = false
     @State private var aiOpinionError = ""
@@ -2600,7 +2600,7 @@ struct SEOTextAnalysisView: View {
         // A two-axis ScrollView was centring its intrinsic-width content and
         // wasting hundreds of pixels as empty gutters on wide displays.
         ScrollView(.vertical) {
-        VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 9) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(analysis.name).font(.title2.weight(.semibold))
@@ -2611,7 +2611,7 @@ struct SEOTextAnalysisView: View {
                     Button { showDocuments = true } label: { Label("Страницы", systemImage: "doc.on.doc") }
                     Button { showCalculationSettings.toggle() } label: { Label("Расчёты", systemImage: "function") }
                     Button { showStopWords.toggle() } label: { Label("Стоп-слова", systemImage: "text.badge.minus") }
-                    Button { generateBrief(analysis); showBrief = true } label: { Label("Generate Content Brief", systemImage: "doc.text") }.disabled(analysis.successfulDocuments.isEmpty)
+                    Button { generateBrief(analysis); scope = .brief } label: { Label("Generate Content Brief", systemImage: "doc.text") }.disabled(analysis.successfulDocuments.isEmpty)
                     Button { start(analysis) } label: { Label(runningID == analysis.id ? "Анализ…" : "Запустить анализ", systemImage: "play.fill") }.buttonStyle(.borderedProminent).disabled(runningID != nil)
                     Spacer(minLength: 0)
                 }
@@ -2619,14 +2619,15 @@ struct SEOTextAnalysisView: View {
             if showLog { processingLog(analysis) }
             if showCalculationSettings { calculationSettings(analysis) }
             if showStopWords { stopWordsEditor }
-            if showBrief, let brief = store.briefs[analysis.id] { briefPreview(brief) }
             HStack {
                 Picker("Раздел", selection: $scope) { ForEach(SEOTextAnalysisScope.allCases) { Text($0.rawValue).tag($0) } }
                     .pickerStyle(.segmented)
                     .frame(width: 860)
                 Spacer(minLength: 0)
             }
-            if scope == .entities {
+            if scope == .brief {
+                briefFullPage(store.briefs[analysis.id] ?? "")
+            } else if scope == .entities {
                 entitiesPane(analysis)
             } else if scope == .aiOpinion {
                 aiOpinionPane(analysis)
@@ -3060,7 +3061,7 @@ struct SEOTextAnalysisView: View {
         }
     }
     private func sourceText(_ document: SEOTextAnalysisDocument) -> String {
-        switch scope { case .text: return document.cleanText; case .headings: return document.headings.map(\.text).joined(separator: "\n"); case .titles: return document.title; case .entities, .aiOpinion: return "" }
+        switch scope { case .text: return document.cleanText; case .headings: return document.headings.map(\.text).joined(separator: "\n"); case .titles: return document.title; case .entities, .aiOpinion, .brief: return "" }
     }
     private func normalizedText(_ document: SEOTextAnalysisDocument) -> String { scope == .text ? document.normalizedText : normalizedTokens(document).joined(separator: " ") }
     private func sourceTokens(_ document: SEOTextAnalysisDocument) -> [String] { SEOTextStatistics.tokens(in: sourceText(document), language: "Auto", removeStopWords: false) }
@@ -3569,12 +3570,54 @@ struct SEOTextAnalysisView: View {
             .frame(height: 125).background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
     }
 
-    private func briefPreview(_ brief: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack { Text("Content Brief").font(.headline); Spacer(); Button("Экспорт Markdown") { SEOTextBriefExporter.export(brief) }; Button("Скрыть") { showBrief = false } }
-            ScrollView { Text(brief).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(8) }
-                .frame(height: 220).background(Color.green.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
-        }.padding(10).background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+    private func briefFullPage(_ brief: String) -> some View {
+        let sections = brief
+            .replacingOccurrences(of: "# CONTENT BRIEF\n\n", with: "")
+            .components(separatedBy: "\n## ")
+            .map { $0.hasPrefix("## ") ? String($0.dropFirst(3)) : $0 }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Content Brief").font(.title3.weight(.semibold))
+                Spacer()
+                Button("Скачать Markdown") { SEOTextBriefExporter.export(brief) }
+                Button("Копировать для Google Docs") { copyBriefForGoogleDocs(brief) }
+                    .disabled(brief.isEmpty)
+                Button("К анализу") { scope = .text }
+            }
+            if brief.isEmpty {
+                ContentUnavailableView("Content Brief ещё не создан", systemImage: "doc.text", description: Text("Нажмите Generate Content Brief, чтобы сформировать задание на основе собранных данных."))
+                    .frame(maxWidth: .infinity, minHeight: 280)
+            } else {
+                // Deliberately no nested ScrollView: the brief uses the full
+                // page width and the outer detail view owns vertical scrolling.
+                ForEach(Array(sections.enumerated()), id: \.offset) { index, section in
+                    let lines = section.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+                    let title = lines.first.map(String.init) ?? "Content Brief"
+                    let body = lines.count > 1 ? String(lines[1]) : ""
+                    let color: Color = title == "Вводные данные" ? .blue : (index % 2 == 0 ? .green : .indigo)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label(title, systemImage: title == "Вводные данные" ? "slider.horizontal.3" : "checklist")
+                            .font(.headline)
+                            .foregroundStyle(color)
+                        Text(body)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                    }
+                    .padding(16)
+                    .background(color.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(color.opacity(0.22)))
+                }
+            }
+        }
+    }
+
+    private func copyBriefForGoogleDocs(_ brief: String) {
+        let board = NSPasteboard.general
+        board.clearContents()
+        // Google Docs receives the complete brief as selectable Unicode text;
+        // headings and bullet markers remain intact when pasted into a doc.
+        board.setString(brief, forType: .string)
     }
 
     private func start(_ analysis: SEOTextAnalysis) {

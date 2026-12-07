@@ -3717,21 +3717,34 @@ enum SEOTextGoogleNLPExporter {
         panel.canCreateDirectories = true
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        var lines = ["URL,Entities,Google Knowledge Graph IDs,Subject,Predicate,Object,Sentence,Dependency,Intersection sites,Google raw response count"]
+        // Keep entity records atomic.  The former export repeated the entire
+        // page-level entity list on every triple row, which made it impossible
+        // to filter or audit one entity at a time in a spreadsheet.
+        var lines = ["Record type,URL,Entity,Entity type,Google Knowledge Graph ID,Salience,Mentions,Subject,Predicate,Object,Sentence,Dependency,Intersection sites,Google raw response count,Used in analysed text"]
         let ownTripleKeys = GoogleCloudNaturalLanguage.ownTripleKeys(artifacts: artifacts, documents: documents)
-        lines[0] += ",Used in analysed text"
         for artifact in artifacts {
-            let entities = artifact.entities.map(\.name).joined(separator: " | ")
-            let googleIDs = artifact.entities.compactMap(\.googleKnowledgeGraphID).joined(separator: " | ")
-            if artifact.triples.isEmpty {
-                lines.append(csv([artifact.url, entities, googleIDs, "", "", "", "", "", "0", String(artifact.responses.count), ""]))
+            // One entity = one CSV row.  IDs are intentionally empty when
+            // Google NLP did not link that entity to the Knowledge Graph.
+            for entity in artifact.entities {
+                lines.append(csv([
+                    "Entity", artifact.url, entity.name, entity.type,
+                    entity.googleKnowledgeGraphID ?? "",
+                    entity.salience.formatted(.number.precision(.fractionLength(6))),
+                    entity.mentions.joined(separator: " | "),
+                    "", "", "", "", "", "", String(artifact.responses.count), ""
+                ]))
             }
             for triple in artifact.triples {
                 let keyCount = intersections.first { value in
                     value.competitorDocumentIDs.contains(artifact.documentID) && value.subject.caseInsensitiveCompare(triple.subject) == .orderedSame && value.predicate.caseInsensitiveCompare(triple.predicate) == .orderedSame && value.object.caseInsensitiveCompare(triple.object) == .orderedSame
                 }?.competitorDocumentIDs.count ?? 0
                 let used = ownTripleKeys.contains(GoogleCloudNaturalLanguage.tripleKey(triple)) ? "Yes" : "No"
-                lines.append(csv([artifact.url, entities, googleIDs, triple.subject, triple.predicate, triple.object, triple.sentence, triple.dependencyLabel, String(keyCount), String(artifact.responses.count), used]))
+                lines.append(csv([
+                    "Triple", artifact.url, "", "", "", "", "",
+                    triple.subject, triple.predicate, triple.object,
+                    triple.sentence, triple.dependencyLabel,
+                    String(keyCount), String(artifact.responses.count), used
+                ]))
             }
         }
         try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)

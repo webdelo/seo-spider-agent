@@ -2531,6 +2531,7 @@ struct SEOTextAnalysisView: View {
     @State private var headingsAIInProgress = false
     @State private var entitiesAIInProgress = false
     @State private var entitiesProgressAnalysisID: UUID?
+    @State private var entitiesDisplayMode = "Показать все"
     @State private var showOnlyUnusedTriples = true
     @State private var showAllTripleVariants = false
     @State private var entitiesError = ""
@@ -2595,7 +2596,10 @@ struct SEOTextAnalysisView: View {
 
     @ViewBuilder private func detail(_ analysis: SEOTextAnalysis) -> some View {
         GeometryReader { geometry in
-        ScrollView([.horizontal, .vertical]) {
+        // The detail area already owns the full space after the sidebar.
+        // A two-axis ScrollView was centring its intrinsic-width content and
+        // wasting hundreds of pixels as empty gutters on wide displays.
+        ScrollView(.vertical) {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 9) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -2638,7 +2642,10 @@ struct SEOTextAnalysisView: View {
                 if subtab == .result { resultTable(analysis) }
                 else if let mode = subtab.ngramMode { analysisMatrix(analysis, mode: mode) }
             }
-        }.padding(18).frame(minWidth: 960, minHeight: geometry.size.height, alignment: .topLeading)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .topLeading)
         }
         }
     }
@@ -3060,13 +3067,36 @@ struct SEOTextAnalysisView: View {
     private func normalizedTokens(_ document: SEOTextAnalysisDocument) -> [String] {
         SEOTextStatistics.analysisTokens(for: document, scope: scope, language: "Auto")
     }
+    @ViewBuilder private func sourceDomainCell(_ source: String) -> some View {
+        let url = URL(string: source)
+        let domain = url?.host?.replacingOccurrences(of: "www.", with: "") ?? source
+        HStack(spacing: 3) {
+            Text(domain).lineLimit(1).truncationMode(.tail)
+            if let url {
+                Link(destination: url) {
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+                .help(source)
+            }
+        }
+        .help(source)
+    }
     private func entitiesPane(_ analysis: SEOTextAnalysis) -> some View {
         let competitorHosts = Set(analysis.includedCompetitorDocuments.map {
             URL(string: $0.url)?.host?.lowercased() ?? $0.url.lowercased()
         })
         let competitorCount = max(1, competitorHosts.count)
         let entityThreshold = min(max(1, analysis.entityMinimumIntersections ?? 2), competitorCount)
-        let values = (store.entities[analysis.id] ?? []).filter { $0.competitorDocumentIDs.count >= entityThreshold }
+        let intersectingEntities = (store.entities[analysis.id] ?? [])
+            .filter { $0.competitorDocumentIDs.count >= entityThreshold }
+            .sorted {
+                if $0.competitorDocumentIDs.count != $1.competitorDocumentIDs.count {
+                    return $0.competitorDocumentIDs.count > $1.competitorDocumentIDs.count
+                }
+                return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+            }
         let triples = store.semanticTriples[analysis.id] ?? []
         let googleArtifacts = store.googleNLPArtifacts[analysis.id] ?? []
         let threshold = min(max(2, analysis.minimumIntersections), competitorCount)
@@ -3092,6 +3122,9 @@ struct SEOTextAnalysisView: View {
         let displayedTripleUsageRows = hasOwnText && showOnlyUnusedTriples ? tripleUsageRows.filter { !$0.usedOnOwnWebsite } : tripleUsageRows
         let ownTripleKeys = GoogleCloudNaturalLanguage.ownTripleKeys(artifacts: googleArtifacts, documents: analysis.documents)
         let aiRecommendedTriples = store.aiTripleRecommendations[analysis.id] ?? []
+        let entityRows = entitiesDisplayMode == "Пропущенные"
+            ? intersectingEntities.filter { !$0.presentOnMyWebsite }
+            : intersectingEntities
         let missingConsensusTriples = hasOwnText ? visibleTriples.filter { $0.ownStatus != "Present" } : visibleTriples
         let missingAITriples = hasOwnText ? aiRecommendedTriples.filter {
             !ownTripleKeys.contains(GoogleCloudNaturalLanguage.tripleKey(subject: $0.subject, predicate: $0.predicate, object: $0.object))
@@ -3143,7 +3176,10 @@ struct SEOTextAnalysisView: View {
                 }.buttonStyle(.borderedProminent).disabled(entitiesAIInProgress || analysis.successfulDocuments.isEmpty)
                 Text("Google Cloud Natural Language API извлекает сущности из очищенных текстов; показаны при пересечении минимум \(entityThreshold) сайтов.").font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Text("\(values.count) сущностей").font(.caption).foregroundStyle(.secondary)
+                Button("Export triples CSV") { SEOTextGoogleNLPExporter.exportCSV(analysis: analysis, artifacts: googleArtifacts, documents: analysis.documents, intersections: triples) }
+                    .disabled(googleArtifacts.isEmpty)
+                Button("Export raw JSON") { SEOTextGoogleNLPExporter.exportJSON(analysis: analysis, artifacts: googleArtifacts, intersections: triples) }
+                    .disabled(googleArtifacts.isEmpty)
             }
             if !entitiesError.isEmpty { Text(entitiesError).font(.caption).foregroundStyle(.red) }
             if entitiesProgressBelongsToAnalysis && (entitiesAIInProgress || entitiesStage == 4) {
@@ -3155,11 +3191,41 @@ struct SEOTextAnalysisView: View {
                     totalDomains: entitiesTotalDomains
                 )
             }
-            if values.isEmpty {
+            Picker("Entities", selection: $entitiesDisplayMode) {
+                Text("Пропущенные").tag("Пропущенные")
+                Text("Показать все").tag("Показать все")
+                Text("Статистика по сайтам").tag("Статистика по сайтам")
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 620)
+            if entitiesDisplayMode == "Статистика по сайтам" {
+                Table(googleArtifacts) {
+                    TableColumn("Сайт") { sourceDomainCell($0.url) }.width(74)
+                    TableColumn("Сущностей") { Text("\($0.entities.count)") }.width(100)
+                    TableColumn("Триплетов") { Text("\($0.triples.count)") }.width(100)
+                    TableColumn("Покрытие Entities") { artifact in
+                        let covered = intersectingEntities.filter { $0.competitorDocumentIDs.contains(artifact.documentID) }.count
+                        Text(intersectingEntities.isEmpty ? "—" : "\(Double(covered) / Double(intersectingEntities.count) * 100, specifier: "%.1f")%")
+                    }.width(150)
+                    TableColumn("Покрытие Triples") { artifact in
+                        let consensus = visibleTriples.filter { $0.competitorDocumentIDs.contains(artifact.documentID) }.map {
+                            GoogleCloudNaturalLanguage.tripleKey(subject: $0.subject, predicate: $0.predicate, object: $0.object)
+                        }
+                        let ai = aiRecommendedTriples.filter { $0.sourceDocumentID == artifact.documentID }.map {
+                            GoogleCloudNaturalLanguage.tripleKey(subject: $0.subject, predicate: $0.predicate, object: $0.object)
+                        }
+                        let covered = Set(consensus).union(ai).count
+                        let target = Set(visibleTriples.map { GoogleCloudNaturalLanguage.tripleKey(subject: $0.subject, predicate: $0.predicate, object: $0.object) })
+                            .union(aiRecommendedTriples.map { GoogleCloudNaturalLanguage.tripleKey(subject: $0.subject, predicate: $0.predicate, object: $0.object) })
+                            .count
+                        Text(target == 0 ? "—" : "\(Double(covered) / Double(target) * 100, specifier: "%.1f")%")
+                    }.width(150)
+                }.frame(minHeight: min(CGFloat(max(1, googleArtifacts.count)) * 44 + 35, 420))
+            } else if entityRows.isEmpty {
                 ContentUnavailableView("Google NLP Entities", systemImage: "sparkles", description: Text("Нажмите Google NLP: Entities, чтобы получить сущности, типы, coverage, evidence и рекомендации."))
                     .frame(maxWidth: .infinity, alignment: .topLeading)
             } else {
-                Table(values) {
+                Table(entityRows) {
                     TableColumn("Entity") { entity in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(entity.name).fontWeight(.semibold)
@@ -3176,33 +3242,6 @@ struct SEOTextAnalysisView: View {
                     TableColumn("Status") { Text($0.status) }.width(120)
                     TableColumn("Evidence") { Text($0.evidence.joined(separator: " · ")).lineLimit(3) }.width(min: 180, ideal: 260)
                     TableColumn("Recommendation") { Text($0.recommendation.isEmpty ? "—" : $0.recommendation).lineLimit(3) }.width(min: 180, ideal: 260)
-                }
-            }
-            if !googleArtifacts.isEmpty {
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack {
-                        Text("Google Cloud NLP · по сайтам").font(.headline)
-                        Spacer()
-                        Button("Export triples CSV") { SEOTextGoogleNLPExporter.exportCSV(analysis: analysis, artifacts: googleArtifacts, documents: analysis.documents, intersections: triples) }
-                        Button("Export raw JSON") { SEOTextGoogleNLPExporter.exportJSON(analysis: analysis, artifacts: googleArtifacts, intersections: triples) }
-                    }
-                    Text("Сущности, триплеты, синтаксические метки и полные ответы Google API сохранены локально. Пересечения учитывают два или более уникальных конкурента.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Table(googleArtifacts) {
-                        TableColumn("URL") { Text($0.url).lineLimit(2).help($0.url) }.width(min: 180, ideal: 280)
-                        TableColumn("Сущности") { artifact in
-                            Text(artifact.entities.map { entity in
-                                entity.googleKnowledgeGraphID.map { "\(entity.name) [\($0)]" } ?? entity.name
-                            }.joined(separator: " · ")).lineLimit(4)
-                        }.width(min: 220, ideal: 340)
-                        TableColumn("Собранные триплеты") { Text($0.triples.map { "\($0.subject) → \($0.predicate) → \($0.object)" }.joined(separator: "\n")).lineLimit(5) }.width(min: 250, ideal: 390)
-                        TableColumn("Пересечения") { artifact in
-                            Text(triples.filter { triple in
-                                triple.sources.contains { $0.documentID == artifact.documentID }
-                                    && triple.competitorDocumentIDs.count >= 2
-                            }.map { "\($0.subject) → \($0.predicate) → \($0.object)" }.joined(separator: "\n")).lineLimit(5)
-                        }.width(min: 240, ideal: 370)
-                    }.frame(minHeight: min(CGFloat(googleArtifacts.count) * 72 + 35, 350))
                 }
             }
             // This is a comparison diagnostic.  A new article has no text to
@@ -3222,7 +3261,7 @@ struct SEOTextAnalysisView: View {
                     Text("Зелёная отметка: такая нормализованная связь есть в анализируемом тексте. Красная: в нём не найдена. Экспорт неиспользуемых содержит только «Источник» и «Триплет».")
                         .font(.caption).foregroundStyle(.secondary)
                     Table(displayedTripleUsageRows) {
-                        TableColumn("Источник") { Text($0.source).lineLimit(2).help($0.source) }.width(min: 220, ideal: 360)
+                        TableColumn("Источник") { sourceDomainCell($0.source) }.width(74)
                         TableColumn("Триплет") { row in
                             HStack(spacing: 7) {
                                 Image(systemName: row.usedOnOwnWebsite ? "checkmark.circle.fill" : "xmark.circle.fill")
@@ -3281,8 +3320,8 @@ struct SEOTextAnalysisView: View {
                                 : left < right
                         }) {
                             TableColumn("Источник") { triple in
-                                Text(triple.sources.first?.url ?? "—").lineLimit(2).help(triple.sources.first?.url ?? "")
-                            }.width(min: 220, ideal: 340)
+                                sourceDomainCell(triple.sources.first?.url ?? "—")
+                            }.width(74)
                             TableColumn("Триплет") { triple in
                                 Text("\(triple.subject) → \(triple.predicate) → \(triple.object)").lineLimit(3)
                             }.width(min: 340, ideal: 560)
@@ -3329,7 +3368,7 @@ struct SEOTextAnalysisView: View {
                     Text(hasOwnText ? "AI не нашёл дополнительных отсутствующих связей или рекомендация ещё не запускалась." : "AI-рекомендации ещё не сформированы.").font(.caption).foregroundStyle(.secondary)
                 } else if !showAllTripleVariants && !missingAITriples.isEmpty {
                     Table(rankedAITriples) {
-                        TableColumn("Источник") { Text($0.sourceURL).lineLimit(2).help($0.sourceURL) }.width(min: 200, ideal: 300)
+                        TableColumn("Источник") { sourceDomainCell($0.sourceURL) }.width(74)
                         TableColumn("Триплет") { Text("\($0.subject) → \($0.predicate) → \($0.object)").lineLimit(3) }.width(min: 270, ideal: 420)
                         TableColumn("Приоритет") { Text($0.priority) }.width(110)
                         TableColumn("Почему AI") { Text($0.reason).lineLimit(3) }.width(min: 200, ideal: 340)

@@ -3282,6 +3282,14 @@ struct SEOTextAnalysisView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
+                    Button("Export knowledge graph CSV") {
+                        SEOTextGoogleNLPExporter.exportKnowledgeGraphCSV(
+                            analysis: analysis,
+                            consensus: rankedConsensusTriples,
+                            aiRecommendations: rankedAITriples
+                        )
+                    }
+                    .disabled(rankedConsensusTriples.isEmpty && rankedAITriples.isEmpty)
                     Button { analyzeSemanticTriples(analysis) } label: {
                         Label(
                             triplesProgressBelongsToAnalysis && triplesAIInProgress ? "Google NLP: анализируем…" : "Google NLP: Triples",
@@ -3797,6 +3805,38 @@ enum SEOTextGoogleNLPExporter {
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let lines = ["Source,Triple"] + rows.map { csv([$0.source, $0.triple]) }
+        try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// A concise export matching the two visible tables of the knowledge
+    /// graph: competitor-confirmed gaps first, then source-backed AI picks.
+    @MainActor static func exportKnowledgeGraphCSV(
+        analysis: SEOTextAnalysis,
+        consensus: [SEOTextSemanticTriple],
+        aiRecommendations: [SEOTextAITripleRecommendation]
+    ) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Knowledge-Graph-Triples-\(safeName(analysis.name)).csv"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.canCreateDirectories = true
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        var lines = ["Section,Source URL,Subject,Predicate,Object,Competitor sites,Priority,My Website,Recommendation"]
+        lines += consensus.map { triple in
+            csv([
+                "Competitor-confirmed", triple.sources.map(\.url).joined(separator: " | "),
+                triple.subject, triple.predicate, triple.object,
+                String(triple.competitorDocumentIDs.count), triple.priority ?? "P2",
+                triple.ownStatus, triple.recommendation
+            ])
+        }
+        lines += aiRecommendations.map { triple in
+            csv([
+                "AI recommended", triple.sourceURL,
+                triple.subject, triple.predicate, triple.object,
+                "", triple.priority, "Absent", triple.reason
+            ])
+        }
         try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 

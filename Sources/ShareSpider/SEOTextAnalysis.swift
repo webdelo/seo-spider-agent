@@ -2530,6 +2530,7 @@ struct SEOTextAnalysisView: View {
     @State private var sortMode = "Плотность"
     @State private var headingsAIInProgress = false
     @State private var entitiesAIInProgress = false
+    @State private var entitiesProgressAnalysisID: UUID?
     @State private var showOnlyUnusedTriples = true
     @State private var showAllTripleVariants = false
     @State private var entitiesError = ""
@@ -2538,14 +2539,12 @@ struct SEOTextAnalysisView: View {
     @State private var entitiesProcessedDomains = 0
     @State private var entitiesTotalDomains = 0
     @State private var triplesAIInProgress = false
+    @State private var triplesProgressAnalysisID: UUID?
     @State private var triplesError = ""
     @State private var triplesStage = 0
     @State private var triplesActiveDomain = ""
     @State private var triplesProcessedDomains = 0
     @State private var triplesTotalDomains = 0
-    @State private var aiTripleRecommendationsInProgress = false
-    @State private var aiTripleRecommendationsError = ""
-    @State private var aiTripleRecommendationSource = ""
     @State private var showTrackedKeywords = false
     @State private var showBrief = false
     @State private var showDocuments = false
@@ -3073,6 +3072,11 @@ struct SEOTextAnalysisView: View {
         let threshold = min(max(2, analysis.minimumIntersections), competitorCount)
         let visibleTriples = triples.filter { $0.competitorDocumentIDs.count >= threshold }
         let hasOwnText = analysis.ownDocument != nil
+        // The view is reused when the author switches analyses.  Progress is
+        // global only to prevent concurrent Google NLP requests, but it must
+        // be rendered exclusively in the card that initiated that request.
+        let entitiesProgressBelongsToAnalysis = entitiesProgressAnalysisID == analysis.id
+        let triplesProgressBelongsToAnalysis = triplesProgressAnalysisID == analysis.id
         // Building the unfiltered audit list allocates a row for every raw
         // Google relation.  Keep the default “clean graph” view responsive:
         // construct this diagnostic data only after the user explicitly asks
@@ -3131,14 +3135,18 @@ struct SEOTextAnalysisView: View {
         }
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Button(entitiesAIInProgress ? "Google NLP: Entities…" : "Google NLP: Entities") { analyzeEntities(analysis) }
-                    .buttonStyle(.borderedProminent).disabled(entitiesAIInProgress || analysis.successfulDocuments.isEmpty)
+                Button { analyzeEntities(analysis) } label: {
+                    Label(
+                        entitiesProgressBelongsToAnalysis && entitiesAIInProgress ? "Google NLP: Entities…" : "Google NLP: Entities",
+                        systemImage: "play.fill"
+                    )
+                }.buttonStyle(.borderedProminent).disabled(entitiesAIInProgress || analysis.successfulDocuments.isEmpty)
                 Text("Google Cloud Natural Language API извлекает сущности из очищенных текстов; показаны при пересечении минимум \(entityThreshold) сайтов.").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Text("\(values.count) сущностей").font(.caption).foregroundStyle(.secondary)
             }
             if !entitiesError.isEmpty { Text(entitiesError).font(.caption).foregroundStyle(.red) }
-            if entitiesAIInProgress || entitiesStage == 4 {
+            if entitiesProgressBelongsToAnalysis && (entitiesAIInProgress || entitiesStage == 4) {
                 aiPipeline(
                     stage: entitiesStage,
                     error: entitiesError,
@@ -3235,10 +3243,12 @@ struct SEOTextAnalysisView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(aiTripleRecommendationsInProgress ? "AI отбирает…" : "AI рекомендации") { recommendTriples(analysis) }
-                        .disabled(aiTripleRecommendationsInProgress || googleArtifacts.isEmpty)
-                    Button(triplesAIInProgress ? "Google NLP: анализируем…" : "Google NLP: Triples") { analyzeSemanticTriples(analysis) }
-                        .buttonStyle(.borderedProminent)
+                    Button { analyzeSemanticTriples(analysis) } label: {
+                        Label(
+                            triplesProgressBelongsToAnalysis && triplesAIInProgress ? "Google NLP: анализируем…" : "Google NLP: Triples",
+                            systemImage: "play.fill"
+                        )
+                    }.buttonStyle(.borderedProminent)
                         .disabled(triplesAIInProgress || analysis.successfulDocuments.isEmpty)
                 }
                 Toggle("Показать все варианты", isOn: $showAllTripleVariants)
@@ -3255,7 +3265,7 @@ struct SEOTextAnalysisView: View {
                     }.font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 }
                 if !triplesError.isEmpty { Text(triplesError).font(.caption).foregroundStyle(.red) }
-                if triplesAIInProgress || triplesStage == 4 {
+                if triplesProgressBelongsToAnalysis && (triplesAIInProgress || triplesStage == 4) {
                     aiPipeline(stage: triplesStage, error: triplesError, activeDomain: triplesActiveDomain, processedDomains: triplesProcessedDomains, totalDomains: triplesTotalDomains)
                 }
                 if showAllTripleVariants {
@@ -3312,12 +3322,10 @@ struct SEOTextAnalysisView: View {
                 if !showAllTripleVariants { Divider() }
                 if !showAllTripleVariants { HStack {
                     Text("Рекомендовано AI").font(.headline)
-                    if aiTripleRecommendationsInProgress { ProgressView().controlSize(.small); Text(aiTripleRecommendationSource).font(.caption).foregroundStyle(.secondary) }
                     Spacer()
                     Text("\(missingAITriples.count)").font(.caption).foregroundStyle(.secondary)
                 } }
-                if !showAllTripleVariants && !aiTripleRecommendationsError.isEmpty { Text(aiTripleRecommendationsError).font(.caption).foregroundStyle(.orange) }
-                if !showAllTripleVariants && missingAITriples.isEmpty && !aiTripleRecommendationsInProgress {
+                if !showAllTripleVariants && missingAITriples.isEmpty {
                     Text(hasOwnText ? "AI не нашёл дополнительных отсутствующих связей или рекомендация ещё не запускалась." : "AI-рекомендации ещё не сформированы.").font(.caption).foregroundStyle(.secondary)
                 } else if !showAllTripleVariants && !missingAITriples.isEmpty {
                     Table(rankedAITriples) {
@@ -3567,6 +3575,7 @@ struct SEOTextAnalysisView: View {
     }
 
     private func analyzeEntities(_ analysis: SEOTextAnalysis) {
+        entitiesProgressAnalysisID = analysis.id
         entitiesAIInProgress = true; entitiesError = ""; entitiesStage = 1
         entitiesActiveDomain = ""
         entitiesProcessedDomains = 0
@@ -3595,6 +3604,7 @@ struct SEOTextAnalysisView: View {
     }
 
     private func analyzeSemanticTriples(_ analysis: SEOTextAnalysis) {
+        triplesProgressAnalysisID = analysis.id
         triplesAIInProgress = true; triplesError = ""; triplesStage = 1
         triplesActiveDomain = ""
         triplesProcessedDomains = 0
@@ -3645,21 +3655,9 @@ struct SEOTextAnalysisView: View {
                 // candidates: the UI shows the exact-match fallback and the
                 // user can rerun the analysis once the configured AI is ready.
                 triplesError = normalizationError
-                aiTripleRecommendationsInProgress = false
                 triplesAIInProgress = false
             }
         }
-    }
-
-    private func recommendTriples(_ analysis: SEOTextAnalysis) {
-        let artifacts = store.googleNLPArtifacts[analysis.id] ?? []
-        guard !artifacts.isEmpty else { return }
-        aiTripleRecommendationsInProgress = true
-        aiTripleRecommendationsError = ""
-        aiTripleRecommendationSource = ""
-        let recommendations = SEOTextTripleRecommendationAI.fromNormalized(store.semanticTriples[analysis.id] ?? [], analysis: analysis)
-        store.setAITripleRecommendations(recommendations, for: analysis.id)
-        aiTripleRecommendationsInProgress = false
     }
 
     private func analyzeAIOpinion(_ analysis: SEOTextAnalysis) {
